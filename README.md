@@ -1,8 +1,8 @@
 # BAVA Protocol
 
-A small, static-memory C99 validation library that validates every frame on a UART link, and every write it carries, before anything is committed to application memory.
+Static-memory C99 framing and write-validation library (`bava_handle_t` = `684` bytes, zero heap allocation) for two-node UART links. BAVA validates every incoming frame and every write it carries—via COBS framing, CRC-16-CCITT, and a registered variable dictionary—before touching application memory.
 
-BAVA enables variable exchange between microcontrollers over asynchronous serial byte streams, ensuring no byte reaches application memory unless five sequential validation gates pass. Rather than introducing a new wire format, BAVA integrates established primitives—Consistent Overhead Byte Stuffing (COBS), CRC-16/CCITT-FALSE, and an in-memory ID-to-pointer dictionary—into a deterministic, fail-closed commit pipeline.
+Rather than introducing a custom wire format, BAVA integrates Consistent Overhead Byte Stuffing (COBS), CRC-16/CCITT-FALSE, and an ID-to-pointer permission table into a deterministic, fail-closed commit gate across five sequential validation stages.
 
 [![Espressif Component Registry](https://img.shields.io/badge/Espressif-Component%20Registry-E7352C.svg)](https://components.espressif.com/components/nishanthraj707/bava)
 [![Arduino Library Reference](https://img.shields.io/badge/Arduino-Library%20Reference-00979D.svg)](https://www.arduino.cc/reference/en/libraries/bava-protocol/)
@@ -14,20 +14,20 @@ BAVA enables variable exchange between microcontrollers over asynchronous serial
 ## Contents
 
 1. [Overview](#overview)
-2. [The Five Validation Gates](#the-five-validation-gates)
-3. [Core Invariants](#core-invariants)
-4. [Scope & Explicit Non-Goals](#scope--explicit-non-goals)
-5. [Hardware Verification](#hardware-verification)
-6. [Specifications](#specifications)
-7. [Installation](#installation)
-8. [Quick Start](#quick-start)
-9. [Public API](#public-api)
-10. [Wire Format](#wire-format)
-11. [Protocol Behavior](#protocol-behavior)
-12. [Platform Integration](#platform-integration)
-13. [Examples](#examples)
-14. [Directory Structure](#directory-structure)
-15. [Migrating from v1](#migrating-from-v1)
+2. [When to Use / When Not to Use](#when-to-use--when-not-to-use)
+3. [The Five Validation Gates](#the-five-validation-gates)
+4. [Core Invariants](#core-invariants)
+5. [Scope & Explicit Non-Goals](#scope--explicit-non-goals)
+6. [Hardware Verification](#hardware-verification)
+7. [Specifications](#specifications)
+8. [Installation](#installation)
+9. [Quick Start](#quick-start)
+10. [Public API](#public-api)
+11. [Wire Format](#wire-format)
+12. [Protocol Behavior](#protocol-behavior)
+13. [Platform Integration](#platform-integration)
+14. [Examples](#examples)
+15. [Directory Structure](#directory-structure)
 16. [License](#license)
 
 ---
@@ -46,6 +46,15 @@ Design properties:
 - **Delimiter resynchronization.** If an in-flight byte is corrupted, truncated, or dropped, the parser safely discards data until the next `0x00` delimiter and re-arms cleanly for subsequent frames.
 - **Streaming non-blocking parser.** `bava_process_byte()` accepts one byte per call without blocking, making it suitable for direct execution from UART RX interrupts or DMA/FIFO poll loops.
 - **Deterministic transaction state.** `bava_tick()` expires unacknowledged transactions and releases the hardware transmit lock without blocking.
+
+---
+
+## When to Use / When Not to Use
+
+- **Use BAVA** for two-board UART control links where a corrupted or invalid write mutates real state (motor setpoints, relays, configuration registers) and you need pure C99 with zero heap allocation.
+- **Use BAVA** when writes need compile-time ID registration, exact payload-size checks, and `BAVA_PERM_READ_ONLY` enforcement at the commit gate.
+- **Skip BAVA** if you only need minimum-latency telemetry streaming without write permissions (Plain COBS + CRC-16 or `SerialTransfer` yields lower RTT and CPU cost).
+- **Skip BAVA** if you need multi-node bus routing, payloads larger than `32` bytes, automatic retransmissions, or cryptographic authentication.
 
 ---
 
@@ -70,23 +79,68 @@ The protocol implementation enforces five operational invariants:
 - **I1 (Fail-Closed Commit):** No byte is written to a registered application variable until all five validation gates pass.
 - **I2 (Commit-Before-ACK):** An acknowledgment (`BAVA_STATUS_OK`) is queued only after the variable has been safely committed to memory.
 - **I3 (Side-Effect-Free Rejection):** Any frame failing a gate modifies no application state and invokes the user error callback with the corresponding status code.
-- **I4 (Static & Bounded Footprint):** All buffers, state trackers, and dictionary slots are statically allocated within `bava_handle_t` (`0` heap allocations, 656 B static RAM).
+- **I4 (Static & Bounded Footprint):** All buffers, state trackers, and dictionary slots are statically allocated within `bava_handle_t` (`0` heap allocations, `684 B` static RAM).
 - **I5 (Delimiter Resynchronization):** Following any wire-level corruption or framing error, the parser resumes cleanly at the next `0x00` frame delimiter.
+
+---
+
+## Scope & Explicit Non-Goals
+
+- Point-to-point full-duplex UART links connecting two cooperating microcontroller nodes.
+- Static dictionary ceiling of `32` registered variables (`BAVA_MAX_VARIABLES`) and `32`-byte maximum payload (`BAVA_MAX_PAYLOAD`).
+- Single outstanding transaction lock (`is_waiting_ack`); no pipelining, congestion control, or automatic retransmission.
+- No multi-node bus arbitration, encryption, message authentication, or safety-standard certification.
 
 ---
 
 ## Hardware Verification
 
-The protocol's zero-heap guarantee and fault-rejection characteristics have been empirically verified on physical microcontroller hardware:
+Measured on ESP32 DevKit V1 (`240 MHz`) -> ESP8266 (`80 MHz`, WiFi disabled) over physical UART at `921,600` baud with `32`-byte payloads across `100,000` syntactic frames (`1,333` wire faults injected across `10` modes, `PRNG_SEED=0xBAFA2026`, `25 ms` TX / `100 ms` RX timeout) followed by a `4,000`-frame semantic fault campaign (`RQ2`).
 
-- **Hardware Test Setup:** ESP32 DevKit V1 (Sender) $\leftrightarrow$ STM32F103 Blue Pill (Receiver) over physical UART at 921,600 baud.
-- **Active Fault Injection:** Byte noise injected into 1 out of every 75 transmitted frames at wire level.
-- **Benchmark Run:** Full hardware run log available in [`bava_report.txt`](./bava_report.txt).
-  - **Processed Frames:** > 106,000 frames under continuous bidirectional traffic.
-  - **Memory Stability:** Exactly `0 B` heap delta throughout the entire benchmark (`Heap_Delta = 0`).
-  - **Memory Footprint:** Exact static RAM cost of `sizeof(bava_handle_t) = 656 bytes`.
-  - **Round-Trip Latency:** ~799 µs median round-trip time (`p50`) at 921,600 baud.
-  - **Integrity Proof:** `0` silent corruptions committed to memory across all 106,000 frames under active fault injection.
+### Design-Point Trade-Offs
+
+| Protocol | Design Point | Primary Strength | Measured Trade-Off (This Bench) |
+| :--- | :--- | :--- | :--- |
+| **SerialTransfer v4.0.0** | Minimal framing, user callbacks | Lowest RTT (`641 µs`) & TX encode cost (`990 cyc`) | No semantic checks (`0/4,000` RQ2 rejects); `298` burst losses and `1` CRC-32-caught corruption observed under this fault harness. |
+| **Plain COBS + CRC-16** | Robust framing only | Clean `0x00` delimiter resync, smallest RAM (`240 B`), `709 µs` RTT | No semantic checks (`0/4,000` RQ2 rejects; delivers invalid ID/size/RO writes to application). |
+| **BAVA v2.1.0** | Validation-first commit gate | Rejects invalid ID/size/RO writes before commit (`4,000/4,000` RQ2) | `+77 µs` (`+10.9%`) RTT, `+444 B` static RAM, and higher CPU (`6,136` TX / `7,229` RX cyc) vs. Plain COBS + CRC-16. |
+
+### Master Evidence Table
+
+| Metric                                                | BAVA v2.1.0       | Plain COBS + CRC-16 | SerialTransfer v4.0.0 |
+| :---------------------------------------------------- | ----------------: | ------------------: | --------------------: |
+| Canonical `RUN_ID`                                    | `0xD674D27B`      | `0x17EB5387`        | `0x8095E7C9`          |
+| Round-Trip Wire Size (`32 B` write + `1 B` ACK)       | 47 B              | 45 B                | 41 B                  |
+| Static State RAM (`sizeof(handle)`)                   | 684 B             | 240 B               | 560 B                 |
+| Syntactic Frames Sent (`Total_Sent`)                  | 100,000           | 100,000             | 100,000               |
+| Clean Delivery (`OK_ACKs` / `Committed`)              | 98,534 / 98,534   | 98,534 / 98,534     | 98,222 / 98,223       |
+| Wire Faults Injected (`Fault_Injected`)               | 1,333             | 1,333               | 1,333                 |
+| Injection Collateral Losses                           | 133               | 133                 | 283                   |
+| Unexplained Clean Losses (`Unexplained_Clean`)        | 0                 | 0                   | 298                   |
+| Total Clean Loss (`ppm`, exact -> rounded)            | 1,348.0 -> 1,348  | 1,348.0 -> 1,348    | 5,888.5 -> 5,888      |
+| Unmasked Clean 95% Bound / Rate (`ppm`)               | <= 30 (3/N)       | <= 30 (3/N)         | 3,029 (obs)           |
+| Silent Corruptions (`Silent_Corrupt`)                 | 0                 | 0                   | 1                     |
+| Silent Corrupt 95% Bound / Rate (`ppm`)               | <= 2,251 (3/N)    | <= 2,251 (3/N)      | 750 (obs)             |
+| RTT Median `p50` across 100 windows (`us`)            | 786               | 709                 | 641                   |
+| RTT `p99` median across 100 windows (`us`)            | 802               | 724                 | 654                   |
+| Active Goodput (`Act_Bps`, mean)                      | 40,695 B/s        | 45,104 B/s          | 49,951 B/s            |
+| Net Goodput (`Net_Bps`, mean)                         | 27,078 B/s        | 29,230 B/s          | 29,821 B/s            |
+| ESP32 Pure Encode Cycles (`Pure_Enc_Cyc`, mean)       | 6,136 cyc         | 2,312 cyc           | 990 cyc               |
+| ESP8266 RX Decode Cycles (`Min/Avg/Max`)              | 7,191/7,229/8,746 | 2,089/2,095/2,966   | 13,001/13,058/16,352  |
+| Heap Delta Across 100 Windows (`Heap_Delta`)          | 0 B               | 0 B                 | 0 B                   |
+| RQ2 Unauthorized / Unfiltered Accepts (`4,000` tests) | 0 / 4,000         | 4,000 / 4,000       | 4,000 / 4,000         |
+| RQ2 Semantic Rejects (`Sem + Len`)                    | 4,000             | 0                   | 0                     |
+
+Notes on the control runs:
+- Control `RQ2` accepts (`4,000 / 4,000`) indicate that framing-only libraries pass valid-CRC frames to application code by design without crashing or corrupting the four read-only guard buffers (`All_4_RO_Intact: YES`).
+- `SerialTransfer v4.0.0`'s `298` burst losses and `1` CRC-32-caught corruption were observed under this fault harness; `0/1,333` vs. `1/1,333` silent corruptions is not statistically significant (`p = 1.0`).
+
+Reproduction & audit artifacts:
+- [`benchmark/README.md`](benchmark/README.md) — reproduction steps and directory overview
+- [`benchmark/RUN_INDEX.md`](benchmark/RUN_INDEX.md) — canonical `RUN_ID`s, SHA-256 hashes, and version traceability
+- [`benchmark/ENVIRONMENT.md`](benchmark/ENVIRONMENT.md) — exact bench wiring, clocks, timeouts, and toolchains
+- [`benchmark/DEVIATION_LOG.md`](benchmark/DEVIATION_LOG.md) — documented capture caveats, mode asymmetry, and rounding notes
+- [`benchmark/scripts/parse_logs.py`](benchmark/scripts/parse_logs.py) — standalone verifier and table generator
 
 ---
 
@@ -104,7 +158,7 @@ The protocol's zero-heap guarantee and fault-rejection characteristics have been
 | Dynamic memory | None |
 | Language | C99, compatible with C++ |
 | Warning policy | Builds with `-Wall -Wextra -Werror -Wstrict-prototypes` |
-| Wire compatibility | Not compatible with v1 (see [Migrating from v1](#migrating-from-v1)) |
+| Wire compatibility | Not wire-compatible with BAVA v1 (added CMD byte, CRC-16, and COBS framing) |
 
 ---
 
@@ -382,15 +436,19 @@ bavaprotocol/
 ├── CMakeLists.txt        Build configuration (Zephyr, ESP-IDF, bare metal)
 ├── Kconfig               Zephyr configuration options
 ├── idf_component.yml     Espressif Component Registry manifest
+├── library.json          PlatformIO library manifest
 ├── library.properties    Arduino Library Manager metadata
 ├── include/
 │   └── bava.h            Public API, types and constants
 ├── src/
 │   ├── bava_crc.c        CRC-16-CCITT
-│   ├── bava_cobs.c       COBS encoder and decoder
 │   ├── bava_dict.c       Object dictionary: registration and updates
-│   ├── bava_state.c      Receive state machine
+│   ├── bava_state.c      COBS decoder, gate pipeline, and state machine
 │   └── bava_tx.c         Frame construction and transmission
+├── benchmark/
+│   ├── logs/             Untouched serial capture logs & SHA256SUMS.txt
+│   ├── scripts/          parse_logs.py conservation verifier & table generator
+│   └── sketches/         ESP32 sender & ESP8266 receiver test sketches
 ├── examples/
 │   ├── arduino_demo/
 │   ├── esp_demo/
