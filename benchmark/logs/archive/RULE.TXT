@@ -1,0 +1,442 @@
+3. Rulebook
+Each rule has a statement, the reason, how to apply it to BAVA and to SerialTransfer, and a check.
+A. Measurement integrity
+R1. Treat the library as read-only during a measured run.
+• Why: Writing library fields repairs behaviour you are trying to measure and hides bugs (F1).
+• BAVA: Use only the public API. If you need to reset, call a documented reset function and count it. Add public counters instead of reading rx_state.
+• SerialTransfer: Use begin, available, rxObj, txObj, sendData and the public status only. Count any use of reset().
+• Check: A search for assignments to library struct fields returns nothing.
+R2. The timed section contains only the operation under test.
+• Why: Probes inside the timed path hid about 340 microseconds in an earlier run.
+• BAVA and SerialTransfer: Start the clock immediately before the send call and stop when the application sees the reply. Memory probes, sorting, prints and statistics go outside.
+• Check: The GPIO pulse on a logic analyzer matches the software RTT within a couple of microseconds.
+R3. One definition of RTT, on both libraries.
+• Why: A different start or stop point makes two numbers incomparable.
+• Apply: Start before the send call, stop when the reply is observed by the application, for both libraries. Add a GPIO marker on each board for one-way latency.
+• Check: The definition is printed in the output header.
+R4. Compare every RTT with the physical floor.
+• Why: A value below the wire time is a measurement error.
+• Apply: floor = (data bytes + reply bytes) x 10 / baud. BAVA with a 32-byte payload is 39 + 8 = 47 bytes, 510 microseconds at 921600 baud. For SerialTransfer, count the bytes actually written; do not assume.
+• Check: Report overhead = RTT minus floor, and fail the run if RTT is below the floor.
+R5. Separate protocol cost from platform cost.
+• Why: Encode time that includes the UART write mixes in driver cost.
+• Apply: Measure encode cycles up to the first byte entering the stream. Measure decode cycles in an offline micro-benchmark with no UART, and in-run per frame. Measure the empty DWT read cost and report it.
+• Check: In-run and offline decode cycles agree within a stated margin.
+R6. Capture-path parity.
+• Why: Receive buffer size and UART FIFO settings change loss and latency.
+• Apply: Same receive buffer on both libraries (for example 256 bytes on the STM32 via build_opt.h, 1024 on the ESP32) and the same polling. Record UART overrun and framing flags as a metric.
+• Check: Zero overruns in the clean run, and overrun counts printed in every run.
+R7. No printing, sorting or allocation during a run.
+• Why: Each one stalls the loop and perturbs the next frame.
+• Apply: Store latency in a fixed histogram. Keep logs in RAM and print at the end. Use LED toggles for progress.
+• Check: The serial monitor is silent between the header and the final report.
+R8. Measure memory consistently.
+• Why: A baseline taken at different points gives a meaningless delta (F10).
+• Apply: Capture the baseline after all initialisation on both boards. On the ESP32 also report minimum free heap. Wrap malloc with a counter. Measure stack by painting.
+• Check: The same procedure is documented for both boards.
+B. Fault injection
+R9. Inject on encoded bytes after the library's CRC, and count actual mutations.
+• Why: A fault applied before the CRC is invisible to it. A scheduled fault that did not alter any byte is not a fault.
+• BAVA: Inject in the transmit callback and increment the injection counter only when a byte changed.
+• SerialTransfer: The library writes directly to the stream, so wrap the stream in a buffering class, inject there, then write.
+• Check: Sender fault log count equals the receiver's rejected plus committed-injected count.
+R10. Same schedule and seeds for both libraries.
+• Why: Different faults make results incomparable.
+• Apply: Use one seeded PRNG and the same draws. Positions are relative to the frame, since the frames differ in length.
+• Check: Re-running with the same seed reproduces the same fault log.
+R11. Cover the fault space.
+• Why: Four deterministic faults prove little (F9).
+• Apply: Random 1, 2, 3 and k-bit flips, bursts of 1 to 8 bytes including more than 16 bits, drop, insert, truncation, noise before the frame, a hit on the delimiter (BAVA 0x00; SerialTransfer its start and stop bytes) and on the length or overhead byte.
+• Check: At least 10^5 faulted frames per library. For random corruption the theoretical escape rate is about 1.5 ppm times 10 (15 ppm) for CRC-16 and about 3,900 ppm for CRC-8, so CRC-8 escapes become measurable at this size.
+R12. Protect markers and warm-up from faults.
+• Why: A faulted control frame corrupts the run itself.
+• Apply: Fault only measured data frames. Print the exclusion rule in the header.
+• Check: No fault log entry has a marker or warm-up sequence number.
+R13. Treat rejection counts as diagnostic, not as the reconciliation basis.
+• Why: One lost frame pair can be one rejection and one spurious delimiter can be two (F4).
+• Apply: Reconcile with sequence-based loss (Rule R16). Report rejections per gate or status separately.
+• Check: The reconciliation uses sequence gaps, not rejection counts.
+R14. Run a control that must fail.
+• Why: A verifier that cannot detect corruption proves nothing.
+• Apply: A build flag that corrupts the application payload before framing. Every variant must then report silent corruption greater than zero.
+• Check: The control run is saved and labelled.
+C. Accounting and ground truth
+R15. Carry independent ground truth in every payload.
+• Why: The library's own CRC cannot validate itself.
+• Apply: Sequence number, a body regenerable from the sequence number, and an application CRC-32. Verify at the receiver. Use the same payload for both libraries.
+• Check: The receiver regenerates the body and compares.
+R16. Track sequences at the receiver.
+• Why: Only sequences tell a lost frame from a lost ACK (F5).
+• Apply: Keep a bitmap of committed sequences. Report committed, gaps, duplicates and out-of-order frames.
+• Check: lost = sent minus committed, with no negative values.
+R17. Check the conservation identities automatically (Section 5).
+• Why: Any mismatch is a harness or library bug, not a result.
+• Apply: Compute the identities on the device and print PASS or FAIL.
+• Check: All identities PASS before any figure is quoted.
+R18. Reset the receiver for every run with a run ID.
+• Why: Counters must belong to one run (F2).
+• Apply: A run-start marker carries a run ID. The receiver resets on a new ID. The final report prints the ID.
+• Check: Two runs in a row without power-cycling give independent counters.
+R19. Classify every lost frame.
+• Why: An unexplained loss is the most valuable anomaly signal.
+• Apply: Reasons: injected and rejected, merged by delimiter, ACK lost, timeout, BUSY. Log the sequence and reason.
+• Check: Unclassified losses equal zero. Print the list if not.
+R20. Use the right denominator for each statistic.
+• Why: A bound on silent corruption must use faulted frames, not committed frames.
+• Apply: Silent corruption bound is 3 divided by N_faulted. Clean-frame loss bound is 3 divided by N_clean. Use an exact (Clopper-Pearson) interval when the count is not zero. Print every N.
+• Check: The report states the denominator beside each bound.
+R21. Size and sweep the semantic campaign.
+• Why: 250 fixed cases per mode give weak, narrow evidence (F7).
+• Apply: Sweep IDs 0 to 255 (registered and not), sizes 0 to 255, read-only and read-write targets, at least 10^4 frames. Count every outcome including timeouts. Hash all registered variables before and after to prove nothing changed.
+• Check: Outcome counts sum to the number sent.
+R22. Record hardware UART errors.
+• Why: Overrun and framing errors explain rejections that are not injected faults.
+• Apply: Read the UART status flags where the core exposes them and count them.
+• Check: The counts are printed per run and per board.
+D. Fair comparison of BAVA and SerialTransfer
+R23. Same conditions.
+• Why: Any difference between runs becomes a difference between libraries.
+• Apply: Same boards, wiring, cable, baud rate, payload, build flags, capture settings and frame counts. Swap sender and receiver roles to detect asymmetry. Randomise run order and repeat at least five times.
+• Check: The configuration block in the output is identical apart from the library name.
+R24. Equal reply semantics.
+• Why: BAVA has a native ACK and SerialTransfer has none, so RTT would otherwise compare an ACK with a bigger or smaller reply.
+• Apply: For SerialTransfer send a 1-byte status packet as the reply, handled in user code. Report the reply size for both.
+• Check: Reply bytes and RTT floor are printed for each library.
+R25. Say what each library does and does not provide.
+• Why: SerialTransfer exposes packets and callbacks and leaves ID, size and permission checks to the application. Comparing library-only behaviour is fair but incomplete.
+• Apply: Report two SerialTransfer rows: library only, and library plus a reference application check written once and tested.
+• Check: The reference check is shown in the artefact.
+R26. Measure wire bytes by counting.
+• Why: Assumed sizes are a common source of error.
+• Apply: Count bytes written per frame through the wrapper. BAVA: N + 7. SerialTransfer: start byte, ID, overhead byte, length, payload, CRC-8, stop byte, to be confirmed by counting.
+• Check: Wire size is printed for every payload pattern.
+R27. Sample size and repetition.
+• Why: A small run cannot show differences at the parts-per-million level.
+• Apply: At least 10^6 frames for headline numbers, two board pairs if possible, at least five repeats.
+• Check: Sample size appears beside every result.
+R28. SerialTransfer-specific handling.
+• Why: A valid packet with a shorter payload is not corruption, and reading a fixed length from the receive buffer returns stale bytes.
+• Apply: After every available() call read status and count CRC, payload and stop-byte errors. Compare the received length with the expected length and read only that many bytes. Do not use sendData with a shorter length as a fault.
+• Check: Rejections are counted from the library's status, not guessed.
+R29. BAVA-specific handling.
+• Why: Inferring gates from internal state is fragile (F15).
+• Apply: Ask the library to expose counters per gate or status. Use them for the receiver report.
+• Check: The receiver's rejection counts come from library counters.
+E. Output
+R30. One header with the full configuration.
+• Why: A result without its configuration cannot be reproduced.
+• Apply: Library name and version, harness version, build hash, board and clock, baud, buffers, timeouts, seeds, fault schedule, capture settings, definitions of each column, all as # key=value lines.
+• Check: The header can reproduce the run on its own.
+R31. A fixed window schema that reconciles.
+• Why: The old CSV could not (F3).
+• Apply: Include lost counts split by reason (Section 6).
+• Check: Every window row satisfies the identities.
+R32. A final block with PASS or FAIL.
+• Why: The device should say whether its own accounting is consistent.
+• Apply: Print key=value lines for both nodes, the identities with PASS or FAIL, and a DONE marker.
+• Check: A run without DONE is incomplete.
+R33. Print event logs once, at the end.
+• Why: Mid-run prints perturb timing.
+• Apply: Keep fault, loss and anomaly logs in RAM and print them after the final block, with a dropped count if the log filled.
+• Check: The dropped count is zero or stated.
+R34. Report latency from a histogram.
+• Why: A mean hides tails, and sorting 1,000 samples is wasteful.
+• Apply: Bins of 2 microseconds or finer. Report minimum, p50, p95, p99, p99.9, maximum and overflow count. Print the non-empty bins at the end.
+• Check: Percentiles can be recomputed from the printed bins.
+R35. Print definitions and units.
+• Why: Net and active throughput differ by the timeout setting.
+• Apply: Active goodput is payload bytes divided by summed RTT of acknowledged frames. Net goodput is payload bytes divided by wall time. All times in microseconds, cycles with the clock in MHz.
+• Check: The definitions appear in the header.
+R36. Integer formatting only.
+• Why: Floating-point snprintf allocated heap on first use.
+• Apply: Use integer formats and fixed-point where a fraction is needed. Pre-warm snprintf before the heap baseline.
+• Check: Heap delta is zero in a run with the library disabled.
+F. Process
+R37. Freeze and tag the harness. Fix bugs in place, add a regression test for each, and run on a PC simulation before flashing. Check: The tag appears in the header.
+R38. Validate the harness before measuring the library. Zero-fault run, K forced faults, control corruption, GPIO against software time, probes on and off, same seed twice. Check: All validation runs are archived.
+R39. Keep raw logs and regenerate tables from them. Check: One script produces every table from the logs.
+R40. Name and describe results modestly. Avoid 'zero-anomaly' and 'proof'. Check: Claims in the paper match the evidence tier.
+4. Standard metrics
+ID
+Metric
+Definition
+Unit
+BAVA source
+SerialTransfer source
+M1
+Frames sent
+Real transmissions, excluding BUSY skips
+count
+Sender
+Sender
+M2
+Frames committed
+Valid frames at the receiver by sequence
+count
+Receiver bitmap
+Receiver bitmap
+M3
+Rejections by reason
+CRC, framing, length, semantic
+count
+Library counters
+status codes
+M4
+Lost frames
+Sent minus committed
+count
+Sequence gaps
+Sequence gaps
+M5
+Clean-frame loss
+Lost frames that were not faulted
+count and bound
+Sender and receiver logs
+Same
+M6
+Injected-fault rejection rate
+Rejected faulted frames over faulted frames
+percent with interval
+Fault log and receiver
+Same
+M7
+Silent corruption
+Committed frames failing the application CRC-32
+count and bound
+Receiver
+Receiver
+M8
+False ACK or unacknowledged commit
+ACK without commit, commit without ACK
+count
+ACK count versus commits
+Reply count versus commits
+M9
+Duplicates and out-of-order
+Repeated or reordered sequences
+count
+Receiver
+Receiver
+M10
+RTT distribution
+Min, p50, p95, p99, p99.9, max
+microseconds
+Sender histogram
+Sender histogram
+M11
+RTT overhead
+RTT minus physical floor
+microseconds
+Derived
+Derived
+M12
+Wire bytes per frame
+Bytes written for data and reply
+bytes
+Stream wrapper
+Stream wrapper
+M13
+Encode cost
+Cycles to first byte in stream
+cycles and microseconds
+Sender
+Sender
+M14
+Decode cost
+Cycles per frame and per byte
+cycles
+Receiver and offline test
+Same
+M15
+Active goodput
+Payload over summed RTT
+bytes per second
+Sender
+Sender
+M16
+Net goodput
+Payload over wall time
+bytes per second
+Sender
+Sender
+M17
+Heap
+Delta, minimum free, malloc count
+bytes and count
+Both boards
+Both boards
+M18
+Stack
+Minimum free
+bytes
+Painting
+Painting
+M19
+Static RAM and flash
+Size of library data and code
+bytes
+Build report
+Build report
+M20
+UART errors
+Overrun, framing, noise flags
+count
+HAL flags
+HAL flags
+M21
+Semantic outcomes
+Accepted, rejected by status, timeout
+count by case
+Sender and receiver
+Reference application check
+M22
+Recovery cost
+Frames lost per fault event
+count
+Fault and loss logs
+Same
+M23
+Maximum sustainable baud
+Baud at which per-byte decode cost equals byte time
+baud
+Derived from M14
+Derived from M14
+5. Conservation identities (check on the device)
+1.  sent = acked OK + NAK + timeouts + busy skipped.
+2.  committed at the receiver = sent minus lost (by sequence), with no duplicates.
+3.  lost = rejected faults + merged by delimiter + lost ACKs + unclassified. Unclassified must be 0.
+4.  faulted frames = rejected faults + committed faulted frames. Each committed faulted frame must be listed and explained.
+5.  acked OK is at most committed. The difference is lost ACKs and must equal the ACK-loss count.
+6.  Semantic outcomes: accepted + rejected by status + timeouts = sent.
+7.  In a zero-fault run: lost = 0, rejected = 0, silent corruption = 0.
+6. Output specification
+6.1 Header (printed once)
+Lines of the form # key=value: harness version, library name and version, build hash, board and clock, baud, payload length, buffer sizes, timeouts, seeds, fault schedule and rates, capture settings, and the one-line definition of RTT, active goodput and net goodput.
+6.2 Window line (integer only, one line per 1,000 frames, printed outside the timed section)
+Column
+Meaning
+sent
+Total frames sent so far
+ok
+Acknowledged in this window
+lost
+Lost in this window
+lost_inj
+Lost because of an injected fault that was rejected
+lost_merged
+Lost as the second frame of a merged pair
+lost_other
+Lost for any other reason (must be 0)
+inj_actual
+Faults that changed bytes
+rtt_min, rtt_p50, rtt_p95, rtt_p99, rtt_max
+Microseconds, from the histogram
+act_bps, net_bps
+Goodput
+enc_cyc
+Mean encode cycles
+heap_delta, stack_free
+Bytes
+uart_err
+UART error flags counted
+6.3 Final block (printed once per node)
+• Sender: totals for every column above, wire bytes, histogram bins (non-empty), identities with PASS or FAIL, and DONE.
+• Receiver: committed, gaps, duplicates, out-of-order, silent corruption with bound, rejections by reason, decode cycles (min, mean, p99, max, per byte), heap, stack, UART errors, run ID, identities, and DONE.
+• Event logs: fault log, loss log with reasons and anomaly entries, printed after the final block with a dropped-entry count.
+7. Acceptance checklist before trusting a run
+• Zero-fault run: 100 percent committed, 0 rejected, 0 silent corruption.
+• Forced K faults: the fault log, receiver rejections and sender losses agree.
+• Control run: silent corruption is greater than zero.
+• GPIO pulse equals software RTT within a couple of microseconds.
+• Probes on and off give the same RTT.
+• RTT is above the physical floor.
+• All conservation identities PASS.
+• Unclassified losses and unexplained anomaly traps are 0, or listed and explained.
+• Same seed gives the same fault log.
+• Header configuration matches on both nodes and is identical apart from the library name.
+8. Library notes
+
+
+
+BAVA. It has a native ACK with status, a permission flag per variable, and per-gate rejections. Ask for public counters per gate and a documented reset call, so the harness never has to read or write internals.
+SerialTransfer. Its README lists packet delimiters, COBS, a CRC-8 with a lookup table and payloads of 1 to 254 bytes, with callbacks and status codes. It has no native ACK and no permission or size table, so replies and semantic checks must be written in the application and identical in the test. Its CRC-8 escapes about 1 in 256 random corruptions in theory, so a fault campaign of 10^5 or more is needed to see the difference from CRC-16. Confirm the packet layout and the begin signature against the release you use.
+
+
+ets Jul 29 2019 12:21:46
+
+rst:0x1 (POWERON_RESET),boot:0x13 (SPI_FAST_FLASH_BOOT)
+configsip: 0, SPIWP:0xee
+clk_drv:0x00,q_drv:0x00,d_drv:0x00,cs0_drv:0x00,hd_drv:0x00,wp_drv:0x00
+mode:DIO, clock div:1
+load:0x3fff0030,len:4640
+load:0x40078000,len:15592
+load:0x40080400,len:3164
+entry 0x4008059c
+
+==========================================================================================================
+ BAVA v2.0 Validation Layer - Unified Benchmark Master (ESP32 -> ESP8266)
+==========================================================================================================
+[INIT] 1/4 Monitor UART initialized at 115,200 baud (single unified log).
+[INIT] 2/4 Datalink UART initialized at 921,600 baud (ESP32 GPIO16/17 <-> ESP8266 D7/D8).
+[INIT] 3/4 BAVA protocol layer initialized with public API callbacks.
+[INIT] 4/4 Benchmark variables registered (0x05, 0x06, 0x08, 0x0C).
+[WARMUP] Synchronizing link for RUN_ID=0x905E0A31
+[WARMUP] Warning: Warm-up gate timed out (RX_Bytes=702, Timeouts=145, Busy=0, LastErr=17, G1=0, G2=0, G3=1, G4=0). Proceeding with caution.
+==========================================================================================================
+# STATIC_RAM_BYTES: sizeof(bava_handle_t) = 684
+# BASELINE_FREE_HEAP_BYTES: 322764
+==========================================================================================================
+Sent,Win_OK,Win_Lost,Actual_Inj,Min_us,p50_us,Avg_us,p95_us,p99_us,Max_us,Act_Bps,Net_Bps,Pure_Enc_Cyc,Heap_Delta,Stack_Free_B,Unexplained_Seq
+1000,0,1000,13,0,0,0,0,0,0,0,0,6082,0,6800,cnt=32(1..32)
+2000,0,1000,13,0,0,0,0,0,0,0,0,6079,0,6736,cnt=32(1001..1032)
+ets Jul 29 2019 12:21:46
+
+rst:0x1 (POWERON_RESET),boot:0x13 (SPI_FAST_FLASH_BOOT)
+configsip: 0, SPIWP:0xee
+clk_drv:0x00,q_drv:0x00,d_drv:0x00,cs0_drv:0x00,hd_drv:0x00,wp_drv:0x00
+mode:DIO, clock div:1
+load:0x3fff0030,len:4640
+load:0x40078000,len:15592
+load:0x40080400,len:3164
+entry 0x4008059c
+
+==========================================================================================================
+ BAVA v2.0 Validation Layer - Unified Benchmark Master (ESP32 -> ESP8266)
+==========================================================================================================
+[INIT] 1/4 Monitor UART initialized at 115,200 baud (single unified log).
+[INIT] 2/4 Datalink UART initialized at 921,600 baud (ESP32 GPIO16/17 <-> ESP8266 D7/D8).
+[INIT] 3/4 BAVA protocol layer initialized with public API callbacks.
+[INIT] 4/4 Benchmark variables registered (0x05, 0x06, 0x08, 0x0C).
+[WARMUP] Synchronizing link for RUN_ID=0x3F9312CD
+[WARMUP] Warning: Warm-up gate timed out (RX_Bytes=702, Timeouts=145, Busy=0, LastErr=17, G1=0, G2=0, G3=1, G4=0). Proceeding with caution.
+==========================================================================================================
+# STATIC_RAM_BYTES: sizeof(bava_handle_t) = 684
+# BASELINE_FREE_HEAP_BYTES: 322764
+==========================================================================================================
+Sent,Win_OK,Win_Lost,Actual_Inj,Min_us,p50_us,Avg_us,p95_us,p99_us,Max_us,Act_Bps,Net_Bps,Pure_Enc_Cyc,Heap_Delta,Stack_Free_B,Unexplained_Seq
+1000,0,1000,13,0,0,0,0,0,0,0,0,6082,0,6800,cnt=32(1..32)
+ets Jul 29 2019 12:21:46
+
+rst:0x1 (POWERON_RESET),boot:0x13 (SPI_FAST_FLASH_BOOT)
+configsip: 0, SPIWP:0xee
+clk_drv:0x00,q_drv:0x00,d_drv:0x00,cs0_drv:0x00,hd_drv:0x00,wp_drv:0x00
+mode:DIO, clock div:1
+load:0x3fff0030,len:4640
+load:0x40078000,len:15592
+load:0x40080400,len:3164
+entry 0x4008059c
+
+==========================================================================================================
+ BAVA v2.0 Validation Layer - Unified Benchmark Master (ESP32 -> ESP8266)
+==========================================================================================================
+[INIT] 1/4 Monitor UART initialized at 115,200 baud (single unified log).
+[INIT] 2/4 Datalink UART initialized at 921,600 baud (ESP32 GPIO16/17 <-> ESP8266 D7/D8).
+[INIT] 3/4 BAVA protocol layer initialized with public API callbacks.
+[INIT] 4/4 Benchmark variables registered (0x05, 0x06, 0x08, 0x0C).
+[WARMUP] Synchronizing link for RUN_ID=0xE9224421
+[WARMUP] Warning: Warm-up gate timed out (RX_Bytes=0, Timeouts=145, Busy=0, LastErr=17, G1=0, G2=0, G3=0, G4=0). Proceeding with caution.
+==========================================================================================================
+# STATIC_RAM_BYTES: sizeof(bava_handle_t) = 684
+# BASELINE_FREE_HEAP_BYTES: 322764
+==========================================================================================================
+Sent,Win_OK,Win_Lost,Actual_Inj,Min_us,p50_us,Avg_us,p95_us,p99_us,Max_us,Act_Bps,Net_Bps,Pure_Enc_Cyc,Heap_Delta,Stack_Free_B,Unexplained_Seq

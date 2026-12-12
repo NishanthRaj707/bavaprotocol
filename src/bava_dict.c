@@ -201,3 +201,27 @@ bava_status_t bava_internal_update(bava_handle_t* bava_handle, uint8_t id, const
 
     return BAVA_STATUS_ERR_NOT_FOUND;
 }
+
+void bava_get_stats(const bava_handle_t* bava_handle, bava_gate_stats_t* out_stats)
+{
+    if (bava_handle == NULL || out_stats == NULL)
+    {
+        return;
+    }
+
+    BAVA_DISABLE_IRQ();
+    memcpy(out_stats, &bava_handle->stats, sizeof(bava_gate_stats_t));
+    BAVA_ENABLE_IRQ();
+}
+
+void bava_reset_stats(bava_handle_t* bava_handle)
+{
+    if (bava_handle == NULL)
+    {
+        return;
+    }
+
+    BAVA_DISABLE_IRQ();
+    memset(&bava_handle->stats, 0, sizeof(bava_gate_stats_t));
+    BAVA_ENABLE_IRQ();
+}

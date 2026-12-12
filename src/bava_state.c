@@ -16,6 +16,15 @@ void bava_process_byte(bava_handle_t* bava_handle, uint8_t rx_byte)
                 if (bava_handle->rx_cmd == BAVA_WRITE)
                 {
                     bava_status_t status = bava_internal_update(bava_handle, bava_handle->rx_id, bava_handle->rx_payload, bava_handle->rx_len);
+                    if (status == BAVA_STATUS_OK) {
+                        bava_handle->stats.rx_committed_ok++;
+                    } else if (status == BAVA_STATUS_ERR_RO) {
+                        bava_handle->stats.gate5_ro++;
+                    } else if (status == BAVA_STATUS_ERR_SIZE) {
+                        bava_handle->stats.gate5_size++;
+                    } else if (status == BAVA_STATUS_ERR_NOT_FOUND) {
+                        bava_handle->stats.gate5_not_found++;
+                    }
                     bava_handle->pending_ack_id = bava_handle->rx_id;
                     bava_handle->pending_ack_status = status;
                     bava_handle->pending_ack_tx = true;
@@ -37,7 +46,11 @@ void bava_process_byte(bava_handle_t* bava_handle, uint8_t rx_byte)
                         if (bava_handle->rx_len >= 1U)
                         {
                             bava_status_t ack_status = (bava_status_t)bava_handle->rx_payload[0];
-                            if (ack_status != BAVA_STATUS_OK && bava_handle->error_callback != NULL)
+                            if (ack_status == BAVA_STATUS_OK)
+                            {
+                                bava_handle->stats.ack_ok_received++;
+                            }
+                            else if (bava_handle->error_callback != NULL)
                             {
                                 bava_handle->error_callback(bava_handle->rx_id, ack_status);
                             }
@@ -59,6 +72,14 @@ void bava_process_byte(bava_handle_t* bava_handle, uint8_t rx_byte)
                     }
                 }
             }
+            else
+            {
+                bava_handle->stats.gate4_crc++;
+            }
+        }
+        else if (bava_handle->rx_state != BAVA_STATE_WAIT_OVERHEAD && bava_handle->rx_state != BAVA_STATE_WAIT_ZERO)
+        {
+            bava_handle->stats.gate1_frame_bound++;
         }
 
         bava_handle->rx_state = BAVA_STATE_WAIT_OVERHEAD;
@@ -105,6 +126,7 @@ void bava_process_byte(bava_handle_t* bava_handle, uint8_t rx_byte)
                  bava_handle->rx_state = BAVA_STATE_READ_ID;
              } else {
                  // Fail-fast mismatch: instantly reject invalid commands
+                 bava_handle->stats.gate3_header++;
                  bava_handle->rx_state = BAVA_STATE_WAIT_ZERO;
              }
              bava_handle->current_crc = bava_crc_update(bava_handle->current_crc, byte);
@@ -123,6 +145,7 @@ void bava_process_byte(bava_handle_t* bava_handle, uint8_t rx_byte)
 
              // Properly transition to PAYLOAD state (or CRC if length is 0) with bounds safety
              if (bava_handle->rx_len > BAVA_MAX_PAYLOAD) {
+                bava_handle->stats.gate3_header++;
                 bava_handle->rx_state = BAVA_STATE_WAIT_ZERO;
                 if (bava_handle->error_callback != NULL) {
                     bava_handle->error_callback(bava_handle->rx_id, BAVA_ERR_INVALID_PAYLOAD_LENGTH);
@@ -155,10 +178,14 @@ void bava_process_byte(bava_handle_t* bava_handle, uint8_t rx_byte)
              break;
 
         case BAVA_STATE_VERIFY_DELIMITER:
+             bava_handle->stats.gate1_frame_bound++;
+             bava_handle->rx_state = BAVA_STATE_WAIT_ZERO;
+             break;
         case BAVA_STATE_WAIT_ZERO:
         case BAVA_STATE_WAIT_OVERHEAD:
         default:
              // Any non-zero byte while waiting for delimiter triggers framing error
+             bava_handle->stats.gate2_cobs++;
              bava_handle->rx_state = BAVA_STATE_WAIT_ZERO;
              break;
     }

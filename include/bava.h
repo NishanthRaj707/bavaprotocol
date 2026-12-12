@@ -162,6 +162,21 @@ typedef enum
     BAVA_STATE_VERIFY_DELIMITER
 } bava_rx_state_t;
 
+// Per-gate diagnostic counters exposed via bava_get_stats()
+typedef struct
+{
+    uint32_t gate1_frame_bound;   // Premature delimiter or overlong frame
+    uint32_t gate2_cobs;          // Reserved / COBS structural violation
+    uint32_t gate3_header;        // Invalid CMD or LEN > BAVA_MAX_PAYLOAD
+    uint32_t gate4_crc;           // CRC-16/CCITT-FALSE mismatch
+    uint32_t gate5_not_found;     // Unregistered variable ID
+    uint32_t gate5_size;          // Payload size mismatch
+    uint32_t gate5_ro;            // Write to BAVA_PERM_READ_ONLY variable
+    uint32_t rx_committed_ok;     // WRITE frames committed to application RAM
+    uint32_t rx_timeouts;         // RX inactivity timeouts
+    uint32_t ack_ok_received;     // Outbound requests acknowledged with BAVA_STATUS_OK
+} bava_gate_stats_t;
+
 // BAVA Handle structure
 typedef struct 
 {
@@ -196,10 +211,11 @@ typedef struct
     volatile uint32_t tx_timestamp;     // Records the exact time a packet was fired
     volatile uint32_t start_time;       // Records start time for RX frame timeout
 
-    // Error Handling
+    // Error Handling & Per-Gate Diagnostics
     bava_error_cb_t error_callback;
     uint16_t incoming_crc;
     uint16_t current_crc;
+    bava_gate_stats_t stats;
     
 
 #ifdef ESP_PLATFORM
@@ -263,6 +279,8 @@ bava_status_t bava_send_raw_write(bava_handle_t* bava_handle, uint8_t id, const 
 bava_status_t bava_send_read(bava_handle_t* bava_handle, uint8_t id);
 bool bava_var_updated(bava_handle_t* bava_handle, uint8_t id);
 void bava_var_clear_update_status(bava_handle_t* bava_handle, uint8_t id);
+void bava_get_stats(const bava_handle_t* bava_handle, bava_gate_stats_t* out_stats);
+void bava_reset_stats(bava_handle_t* bava_handle);
 
 // Checksum functions
 uint16_t bava_crc_update(uint16_t crc, uint8_t data);

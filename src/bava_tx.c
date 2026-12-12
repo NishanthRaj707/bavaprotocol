@@ -209,6 +209,7 @@ static inline void bava_check_rx_timeout(bava_handle_t* bava_handle)
     {
         BAVA_DISABLE_IRQ();
         bava_handle->rx_state = BAVA_STATE_WAIT_OVERHEAD;
+        bava_handle->stats.rx_timeouts++;
         BAVA_ENABLE_IRQ();
 
         if (bava_handle->error_callback != NULL)
