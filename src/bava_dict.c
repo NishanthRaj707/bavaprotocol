@@ -1,9 +1,6 @@
 #include "bava.h"
 #include <string.h>
 
-#if defined(__ZEPHYR__)
-unsigned int bava_zephyr_irq_key = 0;
-#endif
 
 // Initialization function
 void bava_init(bava_handle_t* bava_handle, bava_tx_cb_t bava_tx_callback)
@@ -14,11 +11,14 @@ void bava_init(bava_handle_t* bava_handle, bava_tx_cb_t bava_tx_callback)
 
 #ifdef ESP_PLATFORM
     bava_handle->tx_mutex = xSemaphoreCreateMutexStatic(&bava_handle->tx_mutex_buffer);
+    portMUX_TYPE mux = portMUX_INITIALIZER_UNLOCKED;
+    bava_handle->rx_mux = mux;
 #elif defined(USE_HAL_DRIVER) && defined(osCMSIS)
     const osMutexAttr_t tx_mutex_attr = { "bava_tx_mutex", osMutexPrioInherit, NULL, 0U };
     bava_handle->tx_mutex = osMutexNew(&tx_mutex_attr);
 #elif defined(__ZEPHYR__)
     k_mutex_init(&bava_handle->tx_mutex);
+    k_spinlock_init(&bava_handle->rx_lock);
 #elif defined(ARDUINO)
     atomic_flag_clear(&bava_handle->tx_lock);
     bava_handle->yield_callback = NULL;

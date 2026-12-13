@@ -41,39 +41,6 @@
 #include <stdbool.h>
 #include <stddef.h>
 
-// CROSS-PLATFORM INTERRUPT CONTROL MACROS
-#if defined(ESP_PLATFORM)
-    #if defined(ARDUINO)
-        #define BAVA_DISABLE_IRQ() noInterrupts()
-        #define BAVA_ENABLE_IRQ()  interrupts()
-    #else
-        #define BAVA_DISABLE_IRQ() portDISABLE_INTERRUPTS()
-        #define BAVA_ENABLE_IRQ()  portENABLE_INTERRUPTS()
-    #endif
-#elif defined(__arm__) || defined(__ARM_ARCH) || defined(USE_HAL_DRIVER) || defined(osCMSIS) || defined(ARDUINO_ARCH_STM32)
-    #define BAVA_DISABLE_IRQ() __disable_irq()
-    #define BAVA_ENABLE_IRQ()  __enable_irq()
-#elif defined(ARDUINO)
-    #if defined(__AVR__)
-        #define BAVA_DISABLE_IRQ() cli()
-        #define BAVA_ENABLE_IRQ()  sei()
-    #else
-        #define BAVA_DISABLE_IRQ() noInterrupts()
-        #define BAVA_ENABLE_IRQ()  interrupts()
-    #endif
-#elif defined(__ZEPHYR__)
-    extern unsigned int bava_zephyr_irq_key;
-    #define BAVA_DISABLE_IRQ() do { bava_zephyr_irq_key = irq_lock(); } while(0)
-    #define BAVA_ENABLE_IRQ()  do { irq_unlock(bava_zephyr_irq_key); } while(0)
-#elif defined(__AVR__)
-    #include <avr/interrupt.h>
-    #define BAVA_DISABLE_IRQ() cli()
-    #define BAVA_ENABLE_IRQ()  sei()
-#else
-    #define BAVA_DISABLE_IRQ() do { } while(0)
-    #define BAVA_ENABLE_IRQ()  do { } while(0)
-#endif
-
 // CONFIGURATION
 #ifndef BAVA_MAX_VARIABLES
 #define BAVA_MAX_VARIABLES 32  // Maximum number of variables in the BAVA system
@@ -92,10 +59,10 @@
 #endif
 
 // BAVA COMMANDS
-#define BAVA_READ 0x01 // Command to read remote variable 
-#define BAVA_READ_RESP 0x81
-#define BAVA_WRITE 0x02 // Command to write/update the remote variable
-#define BAVA_WRITE_ACK 0x82 // Acknowledgement to the update
+#define BAVA_READ 0x01       // Command to read remote variable 
+#define BAVA_READ_RESP 0x81  // Response with data for the read command
+#define BAVA_WRITE 0x02      // Command to write/update the remote variable
+#define BAVA_WRITE_ACK 0x82  // Response for  the write command
 
 #ifdef __cplusplus
 extern "C" {
@@ -221,10 +188,12 @@ typedef struct
 #ifdef ESP_PLATFORM
     SemaphoreHandle_t tx_mutex;        // For bava_send_write
     StaticSemaphore_t tx_mutex_buffer; // Static storage for zero-heap FreeRTOS mutex
+    portMUX_TYPE rx_mux;
 #elif defined(USE_HAL_DRIVER) && defined(osCMSIS)
     osMutexId_t tx_mutex;       // STM32 CMSIS-RTOS Mutex
 #elif defined(__ZEPHYR__)
     struct k_mutex tx_mutex;    // Zephyr RTOS Mutex
+    struct k_spinlock rx_lock;
 #elif defined(ARDUINO)
     atomic_flag tx_lock;        // Atomic lock for Arduino targets
     void (*yield_callback)(void);
@@ -281,16 +250,6 @@ bool bava_var_updated(bava_handle_t* bava_handle, uint8_t id);
 void bava_var_clear_update_status(bava_handle_t* bava_handle, uint8_t id);
 void bava_get_stats(const bava_handle_t* bava_handle, bava_gate_stats_t* out_stats);
 void bava_reset_stats(bava_handle_t* bava_handle);
-
-// Checksum functions
-uint16_t bava_crc_update(uint16_t crc, uint8_t data);
-
-// Internal variable update
-bava_status_t bava_internal_update(bava_handle_t* bava_handle, uint8_t id, const uint8_t* payload, uint8_t size);
-
-// Command / ACK responses
-void bava_cmd_write_ack(bava_handle_t* bava_handle, uint8_t id, bava_status_t status);
-void bava_cmd_read_request(bava_handle_t* bava_handle, uint8_t id);
 
 #ifdef __cplusplus
 }
