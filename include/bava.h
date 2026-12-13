@@ -207,6 +207,23 @@ typedef struct
 
 } bava_handle_t;
 
+
+static inline void bava_disable_irq(bava_handle_t *h)
+{
+    #if defined(ESP_PLATFORM)
+    portENTER_CRITICAL_SAFE(&h->rx_mux);
+    #elif defined(ARDUINO)
+    noInterrupts();
+    #elif defined(__ZEPHYR__)
+    k_spin_lock(&h->rx_lock);
+    #else
+    if(h->enter_critical != NULL)
+    {
+        h->enter_critical();
+    }
+    #endif
+
+}
 // PORTABLE ENDIANNESS HELPERS (Directive 6: No POSIX socket dependence)
 #if (defined(__BYTE_ORDER__) && (__BYTE_ORDER__ == __ORDER_BIG_ENDIAN__)) || \
     defined(__BIG_ENDIAN__) || defined(_BIG_ENDIAN)
