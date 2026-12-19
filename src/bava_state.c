@@ -11,7 +11,7 @@ void bava_process_byte(bava_handle_t* bava_handle, uint8_t rx_byte)
     {
         if (bava_handle->rx_state == BAVA_STATE_VERIFY_DELIMITER)
         {
-            if (bava_handle->incoming_crc == bava_handle->current_crc)
+            if (bava_handle->incoming_crc == bava_handle->current_crc & bava_handle->cobs_distance != 1)
             {
                 if (bava_handle->rx_cmd == BAVA_WRITE)
                 {

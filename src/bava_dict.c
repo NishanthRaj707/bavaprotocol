@@ -59,6 +59,11 @@ bool bava_register_var(bava_handle_t* bava_handle, uint8_t id, void* variable_po
         }
     }
 
+    if (permissions != BAVA_READ_ONLY|BAVA_TYPE_U16 || permissions != BAVA_READ_ONLY|BAVA_TYPE_U32 || permissions != BAVA_READ_ONLY || permissions != BAVA_READ_WRITE|BAVA_TYPE_U16 || permissions != BAVA_READ_WRITE|BAVA_TYPE_U32 || permissions != BAVA_READ_WRITE)
+    {
+        return false;
+    }
+
     uint8_t index = bava_handle->var_count;
     bava_handle->variables[index].id = id;
     bava_handle->variables[index].var_ptr = variable_pointer;
@@ -123,9 +128,9 @@ bool bava_read_var(bava_handle_t *bava, uint8_t id, void *dest_buf, uint8_t size
                 return false;
             }
 
-            BAVA_DISABLE_IRQ();
+            bava_crit_key_t key = BAVA_CRITICAL_ENTER(bava);
             memcpy(dest_buf, bava->variables[i].var_ptr, (size_t)size);
-            BAVA_ENABLE_IRQ();
+            BAVA_CRITICAL_EXIT(bava,key);
 
             return true;
         }
@@ -147,7 +152,7 @@ bava_status_t bava_internal_update(bava_handle_t* bava_handle, uint8_t id, const
         if (bava_handle->variables[i].id == id)
         {
             // 1. Permission Check: reject write to read-only variable
-            if (bava_handle->variables[i].permissions == BAVA_PERM_READ_ONLY)
+            if (bava_handle->variables[i].permissions == BAVA_PERM_READ_ONLY|BAVA_TYPE_U16 ||bava_handle->variables[i].permissions == BAVA_PERM_READ_ONLY|BAVA_TYPE_U32 || bava_handle->variables[i].permissions == BAVA_PERM_READ_ONLY)
             {
                 return BAVA_STATUS_ERR_RO;
             }
@@ -171,10 +176,11 @@ bava_status_t bava_internal_update(bava_handle_t* bava_handle, uint8_t id, const
                 memcpy(&temp_val, payload, sizeof(temp_val));
                 temp_val = bava_ntohs(temp_val);
 
-                BAVA_DISABLE_IRQ();
+                BAVA_CRITICAL_ENTER(bava_handle);
                 memcpy(bava_handle->variables[i].var_ptr, &temp_val, sizeof(temp_val));
                 bava_handle->variables[i].updated = true;
-                BAVA_ENABLE_IRQ();
+                BAVA_CRITICAL_EXIT(bava_handle,key);
+                
             }
             else if (type_flag == BAVA_TYPE_U32 && size == 4U)
             {
@@ -182,17 +188,17 @@ bava_status_t bava_internal_update(bava_handle_t* bava_handle, uint8_t id, const
                 memcpy(&temp_val, payload, sizeof(temp_val));
                 temp_val = bava_ntohl(temp_val);
 
-                BAVA_DISABLE_IRQ();
+                bava_crit_key_t key = BAVA_CRITICAL_ENTER(bava_handle);
                 memcpy(bava_handle->variables[i].var_ptr, &temp_val, sizeof(temp_val));
                 bava_handle->variables[i].updated = true;
-                BAVA_ENABLE_IRQ();
+                BAVA_CRITICAL_EXIT(bava_handle, key);
             }
             else
             {
-                BAVA_DISABLE_IRQ();
+                bava_crit_key_t key = BAVA_CRITICAL_ENTER(bava_handle);
                 memcpy(bava_handle->variables[i].var_ptr, payload, (size_t)size);
                 bava_handle->variables[i].updated = true;
-                BAVA_ENABLE_IRQ();
+                BAVA_CRITICAL_EXIT(bava_handle,key);
             }
 
             return BAVA_STATUS_OK;
@@ -209,9 +215,9 @@ void bava_get_stats(const bava_handle_t* bava_handle, bava_gate_stats_t* out_sta
         return;
     }
 
-    BAVA_DISABLE_IRQ();
+    bava_crit_key_t key = BAVA_CRITICAL_ENTER(bava_handle);
     memcpy(out_stats, &bava_handle->stats, sizeof(bava_gate_stats_t));
-    BAVA_ENABLE_IRQ();
+    BAVA_CRITICAL_EXIT(bava_handle,key);
 }
 
 void bava_reset_stats(bava_handle_t* bava_handle)
@@ -221,7 +227,7 @@ void bava_reset_stats(bava_handle_t* bava_handle)
         return;
     }
 
-    BAVA_DISABLE_IRQ();
+    bava_crit_key_t key = BAVA_CRITICAL_ENTER(bava_handle);
     memset(&bava_handle->stats, 0, sizeof(bava_gate_stats_t));
-    BAVA_ENABLE_IRQ();
+    BAVA_CRITICAL_EXIT(bava_handle,key);
 }

@@ -37,6 +37,22 @@
     #endif
 #endif
 
+//SMP CRITICAL SECTION 
+#if defined(ESP_PLATFORM)
+    typedef uint8_t bava_crit_key_t;
+#elif defined(__ZEPHYR__)
+    typedef k_spinlock_key_t bava_crit_key_t;
+#elif defined(__ARM_ARCH_6M__) || defined(__ARM_ARCH_7M__) || \
+      defined(__ARM_ARCH_7EM__) || defined(__ARM_ARCH_8M_BASE__) || \
+      defined(__ARM_ARCH_8M_MAIN__)
+    typedef uint32_t bava_crit_key_t;
+#elif defined(__AVR__)
+    #include <avr/interrupt.h>
+    typedef uint8_t bava_crit_key_t;
+#else
+    typedef uint8_t bava_crit_key_t;
+#endif
+
 #include <stdint.h>
 #include <stdbool.h>
 #include <stddef.h>
@@ -207,23 +223,69 @@ typedef struct
 
 } bava_handle_t;
 
-
-static inline void bava_disable_irq(bava_handle_t *h)
+#ifndef BAVA_CRIT_ENTER
+static inline bava_crit_key_t bava_crit_enter_default(bava_handle_t *h)
 {
     #if defined(ESP_PLATFORM)
-    portENTER_CRITICAL_SAFE(&h->rx_mux);
-    #elif defined(ARDUINO)
-    noInterrupts();
+        portENTER_CRITICAL_SAFE(&h->rx_mux);
+        return 0U;
     #elif defined(__ZEPHYR__)
-    k_spin_lock(&h->rx_lock);
+        return k_spin_lock(&h->rx_lock);
+    #elif defined(__ARM_ARCH_6M__) || defined(__ARM_ARCH_7M__) || \
+        defined(__ARM_ARCH_7EM__) || defined(__ARM_ARCH_8M_BASE__) || \
+        defined(__ARM_ARCH_8M_MAIN__)
+        (void)h;
+        uint32_t primask;
+        __asm__ volatile ("mrs %0, primask\n\tcpsid i" : "=r" (primask) :: "memory");
+        return primask;
+    #elif defined(__AVR__)
+        (void)h;
+        uint8_t sreg = SREG;
+        cli();
+        return sreg;
+    #elif defined(ARDUINO)
+        (void)h;
+        noInterrupts();
+        return 0U;
     #else
-    if(h->enter_critical != NULL)
-    {
-        h->enter_critical();
-    }
+        if (h != NULL && h->enter_critical != NULL) {
+            h->enter_critical();
+        }
+        return 0U;
     #endif
-
 }
+
+static inline void bava_crit_exit_default(bava_handle_t *h, bava_crit_key_t key)
+{
+    #if defined(ESP_PLATFORM)
+        (void)key;
+        portEXIT_CRITICAL_SAFE(&h->rx_mux);
+    #elif defined(__ZEPHYR__)
+        k_spin_unlock(&h->rx_lock, key);
+    #elif defined(__ARM_ARCH_6M__) || defined(__ARM_ARCH_7M__) || \
+        defined(__ARM_ARCH_7EM__) || defined(__ARM_ARCH_8M_BASE__) || \
+        defined(__ARM_ARCH_8M_MAIN__)
+        (void)h;
+        __asm__ volatile ("msr primask, %0" :: "r" (key) : "memory");
+    #elif defined(__AVR__)
+        (void)h;
+        SREG = key;
+    #elif defined(ARDUINO)
+        (void)h;
+        (void)key;
+        interrupts();
+    #else
+        (void)key;
+        if (h != NULL && h->exit_critical != NULL) {
+            h->exit_critical();
+        }
+    #endif
+}
+
+#define BAVA_CRITICAL_ENTER(h)      bava_crit_enter_default((h))
+#define BAVA_CRITICAL_EXIT(h, key)  bava_crit_exit_default((h), (key))
+#endif
+
 // PORTABLE ENDIANNESS HELPERS (Directive 6: No POSIX socket dependence)
 #if (defined(__BYTE_ORDER__) && (__BYTE_ORDER__ == __ORDER_BIG_ENDIAN__)) || \
     defined(__BIG_ENDIAN__) || defined(_BIG_ENDIAN)
