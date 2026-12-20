@@ -36,10 +36,12 @@ void bava_process_byte(bava_handle_t* bava_handle, uint8_t rx_byte)
                 }
                 else if (bava_handle->rx_cmd == BAVA_WRITE_ACK || bava_handle->rx_cmd == BAVA_READ_RESP)
                 {
+                    bava_crit_key_t key = BAVA_CRITICAL_ENTER(bava_handle);
                     if (bava_handle->is_waiting_ack && bava_handle->waiting_ack_id == bava_handle->rx_id)
                     {
                         bava_handle->is_waiting_ack = false;
                     }
+                    BAVA_CRITICAL_EXIT(bava_handle,key);
 
                     if (bava_handle->rx_cmd == BAVA_WRITE_ACK)
                     {
@@ -83,7 +85,9 @@ void bava_process_byte(bava_handle_t* bava_handle, uint8_t rx_byte)
         }
 
         bava_handle->rx_state = BAVA_STATE_WAIT_OVERHEAD;
+        bava_crit_key_t key = BAVA_CRITICAL_ENTER(bava_handle);
         bava_handle->start_time = bava_handle->current_time_ms;
+        BAVA_CRITICAL_EXIT(bava_handle,key);
         return;
     }
 
@@ -93,7 +97,9 @@ void bava_process_byte(bava_handle_t* bava_handle, uint8_t rx_byte)
         bava_handle->cobs_distance = rx_byte;
         bava_handle->current_crc = 0xFFFFU;
         bava_handle->rx_state = BAVA_STATE_READ_CMD;
+        bava_crit_key_t key = BAVA_CRITICAL_ENTER(bava_handle);
         bava_handle->start_time = bava_handle->current_time_ms;
+        BAVA_CRITICAL_EXIT(bava_handle,key);
         return;
     }
 
@@ -109,8 +115,15 @@ void bava_process_byte(bava_handle_t* bava_handle, uint8_t rx_byte)
 
     if (bava_handle->cobs_distance == 0)
     {
-        byte = 0x00;
+        bool skip_zero = bava_handle->is_cobs_distance_255;
         bava_handle->cobs_distance = rx_byte;
+        bava_handle->is_cobs_distance_255 =(rx_byte == 0xFF);
+
+        if(skip_zero){
+            return;
+        }
+
+        byte = 0x00;
     }
     else
     {

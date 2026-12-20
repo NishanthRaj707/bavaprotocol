@@ -173,6 +173,7 @@ typedef struct
     uint8_t rx_len;
     uint8_t rx_idx;                 // Tracks bytes read into the payload buffer
     uint8_t cobs_distance;
+    bool is_cobs_distance_255;
     uint8_t rx_payload[BAVA_MAX_PAYLOAD];
 
     volatile uint8_t waiting_ack_id;       // The outbound request ID waiting for an ACK
