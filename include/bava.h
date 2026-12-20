@@ -1,46 +1,19 @@
 #ifndef BAVA_H
 #define BAVA_H
 
-#ifdef ESP_PLATFORM
-    #if defined(ARDUINO) && __has_include(<Arduino.h>)
-    #include <Arduino.h>
+#include <stdint.h>
+#include <stdbool.h>
+#include <stddef.h>
+
+#if defined(ESP_PLATFORM)
+    #if defined(ARDUINO) && defined(__has_include) && __has_include(<Arduino.h>)
+        #include <Arduino.h>
     #endif
     #include "freertos/FreeRTOS.h"
     #include "freertos/semphr.h"
-    #include "freertos/task.h"
-#elif defined(USE_HAL_DRIVER) && defined(osCMSIS) 
-    #include "cmsis_os.h" 
-#elif defined(ARDUINO)
-    #if __has_include(<Arduino.h>)
-    #include <Arduino.h>
-    #endif
-    #if defined(__cplusplus)
-        #include <atomic>
-        using std::atomic_flag;
-    #else
-        #include <stdatomic.h>
-    #endif 
-#elif defined(__ZEPHYR__)
-    #include <zephyr/kernel.h>
-    #if defined(__cplusplus)
-        #include <atomic>
-        using std::atomic_flag;
-    #else
-        #include <stdatomic.h>
-    #endif
-#else
-    #if defined(__cplusplus)
-        #include <atomic>
-        using std::atomic_flag;
-    #else
-        #include <stdatomic.h>
-    #endif
-#endif
-
-//SMP CRITICAL SECTION 
-#if defined(ESP_PLATFORM)
     typedef uint8_t bava_crit_key_t;
 #elif defined(__ZEPHYR__)
+    #include <zephyr/kernel.h>
     typedef k_spinlock_key_t bava_crit_key_t;
 #elif defined(__ARM_ARCH_6M__) || defined(__ARM_ARCH_7M__) || \
       defined(__ARM_ARCH_7EM__) || defined(__ARM_ARCH_8M_BASE__) || \
@@ -50,12 +23,11 @@
     #include <avr/interrupt.h>
     typedef uint8_t bava_crit_key_t;
 #else
+    #if defined(ARDUINO) && defined(__has_include) && __has_include(<Arduino.h>)
+        #include <Arduino.h>
+    #endif
     typedef uint8_t bava_crit_key_t;
 #endif
-
-#include <stdint.h>
-#include <stdbool.h>
-#include <stddef.h>
 
 // CONFIGURATION
 #ifndef BAVA_MAX_VARIABLES
@@ -102,6 +74,7 @@ typedef enum
 // PERMISSION FLAGS
 #define BAVA_PERM_READ_ONLY   0x01U
 #define BAVA_PERM_READ_WRITE  0x02U
+#define BAVA_PERM_MASK        0x0FU
 
 // Type metadata flags for multi-byte endianness conversion (bits 4..7)
 #define BAVA_TYPE_RAW         0x00U
@@ -206,16 +179,11 @@ typedef struct
     SemaphoreHandle_t tx_mutex;        // For bava_send_write
     StaticSemaphore_t tx_mutex_buffer; // Static storage for zero-heap FreeRTOS mutex
     portMUX_TYPE rx_mux;
-#elif defined(USE_HAL_DRIVER) && defined(osCMSIS)
-    osMutexId_t tx_mutex;       // STM32 CMSIS-RTOS Mutex
 #elif defined(__ZEPHYR__)
     struct k_mutex tx_mutex;    // Zephyr RTOS Mutex
     struct k_spinlock rx_lock;
-#elif defined(ARDUINO)
-    atomic_flag tx_lock;        // Atomic lock for Arduino targets
-    void (*yield_callback)(void);
 #else
-    atomic_flag tx_lock;
+    volatile bool tx_lock;
     // Allows bare-metal devs to pass a custom delay or watchdog reset
     void (*yield_callback)(void);
     void (*enter_critical)(void); // Manual fallback for bare metal
@@ -224,7 +192,7 @@ typedef struct
 
 } bava_handle_t;
 
-#ifndef BAVA_CRIT_ENTER
+#ifndef BAVA_CRITICAL_ENTER
 static inline bava_crit_key_t bava_crit_enter_default(bava_handle_t *h)
 {
     #if defined(ESP_PLATFORM)

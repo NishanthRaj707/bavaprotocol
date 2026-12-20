@@ -1,0 +1,550 @@
+BAVA C99 LIBRARY — CRITICAL & HIGH BUG RESOLUTION AUDIT & SCORE REPORT
+================================================================================
+Audit Target: Working-tree changes against /home/bava/Desktop/bavaprotocol/bugs.txt
+Scope: CRITICAL-01..CRITICAL-02 and HIGH-01..HIGH-14 (all 16 Critical & High bugs)
+Mode: Strict Read-Only Source & Compile Audit (Zero modifications to include/ or src/)
+
+Files Inspected (Exact Line Numbers Observed):
+  - include/bava.h       (lines 1–297)
+  - src/bava_crc.c       (lines 1–18)
+  - src/bava_dict.c      (lines 1–224)
+  - src/bava_state.c     (lines 1–205)
+  - src/bava_tx.c        (lines 1–416)
+
+Build Verification Check Executed:
+  Command: gcc -std=c99 -Wall -Wextra -fsyntax-only -Iinclude \
+           src/bava_crc.c src/bava_dict.c src/bava_state.c src/bava_tx.c
+  Result:  FAILED (Exit Code 1) — compilation errors in ALL 4 .c files and include/bava.h:
+    1. include/bava.h:17             error: unknown type name 'uint8_t' (#include <stdint.h> is at L20, after L6/L12/L15/L17)
+    2. src/bava_dict.c:53           error: 'BAVA_READ_ONLY' / 'BAVA_READ_WRITE' undeclared
+    3. src/bava_dict.c:146          warning: suggest parentheses around comparison in operand of '|' [-Wparentheses]
+    4. src/bava_dict.c:173          error: 'key' undeclared in bava_internal_update() U16 branch (L170)
+    5. src/bava_dict.c:209,211      warning: passing argument 1 of 'bava_crit_enter/exit_default' discards 'const' qualifier
+    6. src/bava_state.c:14          warning: suggest parentheses around comparison in operand of '&' [-Wparentheses]
+    7. src/bava_state.c:145         error: implicit declaration of function 'bava_crc_update'
+    8. src/bava_tx.c:16,19          error: 'bava_handle_t' has no member named 'tx_locked' (field is 'tx_lock')
+    9. src/bava_tx.c:95,97          error: implicit declaration of 'BAVA_CRIT_ENTER' / 'BAVA_CRIT_EXIT' (also L328, L352)
+   10. src/bava_tx.c:116            error: implicit declaration of function 'bava_crc_update'
+   11. src/bava_tx.c:236,241        error: implicit declaration of 'bava_cmd_write_ack' / 'bava_cmd_read_request'
+       (Plus platform headers <freertos/FreeRTOS.h>, <freertos/semphr.h>, <zephyr/kernel.h> are omitted for ESP/Zephyr.)
+
+================================================================================
+EXECUTIVE SUMMARY & SCORECARD
+================================================================================
+
++-------------+--------------------------------------------------------+----------------------+-------+
+| Bug ID      | Title                                                  | Resolution Status    | Score |
++-------------+--------------------------------------------------------+----------------------+-------+
+| CRITICAL-01 | Gate 5 RO Bypass Paired With Type Flags                | REGRESSED / BROKEN   |   0   |
+| CRITICAL-02 | Dual-Core SMP Data Tearing on ESP_PLATFORM             | PARTIAL (Regressions)|  60   |
++-------------+--------------------------------------------------------+----------------------+-------+
+| HIGH-01     | Fail-Open Permission Model (Register & Update)         | REGRESSED / BROKEN   |   0   |
+| HIGH-02     | Unconditional IRQ Re-Enable / Zephyr Global Key        | PARTIAL (Hdr Order)  |  80   |
+| HIGH-03     | Missing Delimiter-Time COBS Check (cobs_distance == 1) | REGRESSED / BROKEN   |   0   |
+| HIGH-04     | Broken COBS 0xFF Continuation (MAX_PAYLOAD >= 248)     | PARTIAL (State Leak) |  35   |
+| HIGH-05     | TOCTOU Race Around is_waiting_ack Across Callers       | REGRESSED (Deadlock) |  20   |
+| HIGH-06     | Outbound ACK Expectation Armed Outside Critical Sec    | SOLVED*              |  95   |
+| HIGH-07     | Split-CS TOCTOU in bava_check_rx_timeout & bava_tick   | SOLVED*              |  95   |
+| HIGH-08     | Torn var_ptr Reads on bava_send_write / read_request   | PARTIAL (RAW Torn)   |  45   |
+| HIGH-09     | Untagged BAVA_WRITE_ACK Stale-ACK Confirmation         | UNSOLVED             |   0   |
+| HIGH-10     | Dead waiting_ack_cmd / Cross-Command Confusion         | PARTIAL              |  70   |
+| HIGH-11     | Unsolicited/Late Responses Mutate Stats/Callbacks/RAM  | UNSOLVED             |   0   |
+| HIGH-12     | Missing NULL Pointer Guards in Public Entry Points     | UNSOLVED             |   0   |
+| HIGH-13     | Strict -std=c99 Violation via <stdatomic.h>            | PARTIAL (Hdr Order)  |  60   |
+| HIGH-14     | Zero-Heap Violation on CMSIS-RTOS (osMutexNew)         | SOLVED (By Removal)* |  80   |
++-------------+--------------------------------------------------------+----------------------+-------+
+* Logic inside the specific bug's target region is fixed, but surrounding translation units fail to compile cleanly
+  or drop CMSIS-RTOS blocking mutex support.
+
+Aggregate Scores:
+  - CRITICAL Bugs (2 total):
+      Solved: 0 | Partial: 1 | Unsolved/Regressed: 1
+      CRITICAL Average Score: 60 / 200 = 30.0%
+  - HIGH Bugs (14 total):
+      Solved: 3 (HIGH-06, HIGH-07, HIGH-14) | Partial: 6 (HIGH-02, HIGH-04, HIGH-05, HIGH-08, HIGH-10, HIGH-13)
+      Unsolved/Regressed: 5 (HIGH-01, HIGH-03, HIGH-09, HIGH-11, HIGH-12)
+      HIGH Average Score: 580 / 1400 = 41.4%
+  - Overall Unweighted Score (16 bugs x 100 pts): 640 / 1600 = 40.0%
+  - Severity-Weighted Score (CRITICAL = 20 pts, HIGH = 10 pts; Total = 180 pts):
+      CRITICAL: 12.0 / 40.0 | HIGH: 58.0 / 140.0 => 70.0 / 180.0 = 38.9%
+  - Effective Build & Runtime Readiness Score: 0% (BLOCKED)
+      The library currently does not compile (`gcc -std=c99`), and three severe runtime regressions were
+      introduced: (1) all writes are rejected as ERR_RO (src/bava_dict.c:146), (2) all valid COBS frames
+      are rejected on delimiter verification (src/bava_state.c:14), and (3) TX busy contention permanently
+      leaks tx_mutex / tx_lock (src/bava_tx.c:100-103).
+
+================================================================================
+DETAILED BUG-BY-BUG VERIFICATION & SOURCE ANALYSIS
+================================================================================
+
+--------------------------------------------------------------------------------
+[CRITICAL-01] Gate 5 Read-Only Permission Bypass When Paired With Type Flags
+Status: REGRESSED / NOT SOLVED  |  Score: 0 / 100 (Weighted: 0.0 / 20.0)
+--------------------------------------------------------------------------------
+Original Defect:
+  bava_internal_update() compared permissions == BAVA_PERM_READ_ONLY without masking off
+  BAVA_TYPE_MASK (0xF0U), allowing writes to variables registered with
+  (BAVA_PERM_READ_ONLY | BAVA_TYPE_U16) or (BAVA_PERM_READ_ONLY | BAVA_TYPE_U32).
+
+Current Code Observed (src/bava_dict.c:146-149):
+  if (bava_handle->variables[i].permissions == BAVA_PERM_READ_ONLY|BAVA_TYPE_U16 ||
+      bava_handle->variables[i].permissions == BAVA_PERM_READ_ONLY|BAVA_TYPE_U32 ||
+      bava_handle->variables[i].permissions == BAVA_PERM_READ_ONLY)
+  {
+      return BAVA_STATUS_ERR_RO;
+  }
+
+Deep Analysis:
+  1. C99 Operator Precedence Regression (100% Write Denial of Service):
+     In C, equality `==` has higher precedence than bitwise OR `|`. The first two clauses parse as:
+       (bava_handle->variables[i].permissions == BAVA_PERM_READ_ONLY) | BAVA_TYPE_U16
+       (bava_handle->variables[i].permissions == BAVA_PERM_READ_ONLY) | BAVA_TYPE_U32
+     Because BAVA_TYPE_U16 (0x10U) and BAVA_TYPE_U32 (0x20U) are non-zero constants, bitwise OR
+     with 0 or 1 always evaluates to >= 0x10U (logically true). Consequently, Gate 5 rejects EVERY
+     inbound write—even valid BAVA_PERM_READ_WRITE variables—with BAVA_STATUS_ERR_RO.
+  2. Still Missing Bitmask Design:
+     Instead of enumerating combinations, Gate 5 should mask the permission bits (or require
+     explicit BAVA_PERM_READ_WRITE in the lower nibble). Compiler warns with [-Wparentheses]
+     at src/bava_dict.c:146.
+
+Remaining Gap:
+  Replace with a masked check (e.g., reject unless `(permissions & 0x0FU) == BAVA_PERM_READ_WRITE`
+  so it both fixes CRITICAL-01 and fails closed for HIGH-01).
+
+--------------------------------------------------------------------------------
+[CRITICAL-02] Dual-Core SMP Data Tearing on ESP_PLATFORM
+Status: PARTIAL (With Compile Errors & Unguarded RX Paths)  |  Score: 60 / 100 (Weighted: 12.0 / 20.0)
+--------------------------------------------------------------------------------
+Original Defect:
+  Commit 2ae4c0a deleted portMUX_TYPE rx_mux from bava_handle_t and replaced SMP spinlocks
+  with single-core noInterrupts() / portDISABLE_INTERRUPTS().
+
+Current Code Observed:
+  - include/bava.h:166: `portMUX_TYPE rx_mux;` restored inside bava_handle_t.
+  - include/bava.h:189-191, 220-222: `portENTER_CRITICAL_SAFE(&h->rx_mux)` and
+    `portEXIT_CRITICAL_SAFE(&h->rx_mux)` inside bava_crit_enter_default / bava_crit_exit_default.
+  - src/bava_dict.c:12-15: Initializes `rx_mux = portMUX_INITIALIZER_UNLOCKED` and static `tx_mutex`.
+  - Protected call sites updated to `BAVA_CRITICAL_ENTER` / `BAVA_CRITICAL_EXIT`:
+    bava_read_var (src/bava_dict.c:122-124), bava_internal_update U32/RAW (L182-194),
+    bava_get_stats (L209-211), bava_reset_stats (L221-223), bava_internal_send_packet arm/revert
+    (src/bava_tx.c:142-150, 167-169), bava_check_rx_timeout (L182-192), bava_poll (L219-232),
+    bava_tick (L252-254, 261-269), bava_process_byte ACK clear & start_time (src/bava_state.c:39-44, 88-90, 96-98).
+
+Deep Analysis (Solved vs. Remaining Defects):
+  1. Solved Core Mechanism (+60 pts):
+     Restoring per-handle `portMUX_TYPE rx_mux` with `portENTER_CRITICAL_SAFE` /
+     `portEXIT_CRITICAL_SAFE` provides true dual-core FreeRTOS spinlock + IRQ masking across
+     Core 0 and Core 1 on ESP32 for the protected critical sections.
+  2. Compilation Blockers Preventing ESP_PLATFORM Usage:
+     - include/bava.h deleted `#include "freertos/FreeRTOS.h"` and `#include "freertos/semphr.h"`;
+       SemaphoreHandle_t, StaticSemaphore_t, portMUX_TYPE, and portENTER_CRITICAL_SAFE are
+       undefined unless the caller manually includes FreeRTOS headers before `#include "bava.h"`.
+     - include/bava.h:20 puts `#include <stdint.h>` AFTER `typedef uint8_t bava_crit_key_t;` (L6).
+     - src/bava_dict.c:170 (`BAVA_TYPE_U16` update) calls `BAVA_CRITICAL_ENTER(bava_handle);`
+       without declaring `key`, causing a hard compile error at L173 (`'key' undeclared`).
+     - src/bava_dict.c:209 passes `const bava_handle_t*` to `bava_crit_enter_default(bava_handle_t*)`,
+       triggering `-Wdiscarded-qualifiers` (incompatible with mutable `portMUX_TYPE rx_mux` lock).
+     - src/bava_tx.c:95, 97, 328, 352 call nonexistent `BAVA_CRIT_ENTER` / `BAVA_CRIT_EXIT`.
+  3. Residual Dual-Core Tearing Paths in bava_process_byte() & RX/TX State:
+     - src/bava_state.c:20-36, 53, 78, 83, 130, 142, 175, 187 mutate `bava_handle->stats.*` and
+       `pending_ack_tx` / `pending_read_resp_tx` OUTSIDE `rx_mux`. If RX ingestion runs on Core 0
+       while Core 1 calls `bava_poll()`, `bava_get_stats()`, or `bava_reset_stats()`, `stats`
+       increments can tear against `memset(&bava_handle->stats, 0, ...)` (src/bava_dict.c:222),
+       and `pending_ack_id` / `pending_ack_tx` can be read/cleared mid-update.
+     - src/bava_state.c:8-10, 85, 91-95 read/write `rx_state` outside `rx_mux` concurrently with
+       `bava_check_rx_timeout()` (src/bava_tx.c:182-192) which modifies `rx_state` inside `rx_mux`.
+
+--------------------------------------------------------------------------------
+[HIGH-01] Fail-Open Permission Model in Registration & Commit Gate
+Status: REGRESSED / NOT SOLVED  |  Score: 0 / 100 (Weighted: 0.0 / 10.0)
+--------------------------------------------------------------------------------
+Original Defect:
+  1. bava_register_var() accepted arbitrary invalid lower-nibble permission values (e.g., 0x00U, 0x03U).
+  2. bava_internal_update() used a blacklist (== BAVA_PERM_READ_ONLY) instead of requiring
+     explicit BAVA_PERM_READ_WRITE.
+
+Current Code Observed:
+  - src/bava_dict.c:53-56 (bava_register_var):
+    if (permissions != BAVA_READ_ONLY|BAVA_TYPE_U16 ||
+        permissions != BAVA_READ_ONLY|BAVA_TYPE_U32 ||
+        permissions != BAVA_READ_ONLY ||
+        permissions != BAVA_READ_WRITE|BAVA_TYPE_U16 ||
+        permissions != BAVA_READ_WRITE|BAVA_TYPE_U32 ||
+        permissions != BAVA_READ_WRITE)
+    {
+        return false;
+    }
+  - src/bava_dict.c:146-149 (bava_internal_update):
+    if (bava_handle->variables[i].permissions == BAVA_PERM_READ_ONLY|BAVA_TYPE_U16 || ...)
+
+Deep Analysis:
+  1. Hard Compile Error (src/bava_dict.c:53):
+     `BAVA_READ_ONLY` and `BAVA_READ_WRITE` do not exist; include/bava.h:67-68 defines
+     `BAVA_PERM_READ_ONLY` and `BAVA_PERM_READ_WRITE`.
+  2. Double Logic Defect in bava_register_var() (L53):
+     - Precedence: `!=` binds tighter than `|` (`(permissions != X) | 0x10U`), always non-zero.
+     - Boolean tautology: Joining `!= A || != B` with logical OR is ALWAYS true for every possible
+       uint8_t value, meaning every call to bava_register_var() would return `false`.
+  3. Still Fail-Open in bava_internal_update() (L146):
+     Commit gate still blacklists READ_ONLY (broken by precedence) rather than requiring
+     `(permissions & 0x0FU) == BAVA_PERM_READ_WRITE` (fail-closed).
+
+--------------------------------------------------------------------------------
+[HIGH-02] Unconditional IRQ Re-Enable Breaks Nested IRQs / Caller Critical Sections
+Status: PARTIAL (Core Save/Restore Implemented; Header Include Order & Typos Fail Build)
+Score: 80 / 100 (Weighted: 8.0 / 10.0)
+--------------------------------------------------------------------------------
+Original Defect:
+  ARM Cortex-M called __disable_irq()/__enable_irq(), AVR called cli()/sei() unconditionally,
+  and Zephyr used a shared process-wide global `bava_zephyr_irq_key`.
+
+Current Code Observed:
+  - include/bava.h:5-18: Defines `bava_crit_key_t` per architecture (`k_spinlock_key_t` on Zephyr,
+    `uint32_t` on ARM Cortex-M, `uint8_t` on AVR).
+  - include/bava.h:168-169: Per-handle `struct k_spinlock rx_lock;` on Zephyr. Global
+    `bava_zephyr_irq_key` completely removed from include/bava.h and src/bava_dict.c.
+  - include/bava.h:186-247: `#ifndef BAVA_CRITICAL_ENTER` wraps portable default helpers:
+    * Zephyr (L192-193, 222-223): `return k_spin_lock(&h->rx_lock);` / `k_spin_unlock(&h->rx_lock, key);`
+    * ARM Cortex-M (L194-200, 224-228): Saves `primask` via `mrs %0, primask\n\tcpsid i` into stack-local
+      `uint32_t` and restores via `msr primask, %0`.
+    * AVR (L201-204, 229-231): Saves `uint8_t sreg = SREG; cli();` and restores `SREG = key;`.
+    * `#ifndef` guard at L186 allows user override of `BAVA_CRITICAL_ENTER` / `BAVA_CRITICAL_EXIT`.
+
+Deep Analysis (Deductions -20):
+  1. Missing / Misordered Headers (-10):
+     - include/bava.h:12 (`uint32_t` on ARM) and L17 (`uint8_t`) precede `#include <stdint.h>` (L20).
+     - include/bava.h:8 (`k_spinlock_key_t`), L168-169 (`struct k_mutex`, `struct k_spinlock`), and
+       L193/L223 (`k_spin_lock`/`k_spin_unlock`) lack `#include <zephyr/kernel.h>`.
+  2. Call-Site Compile Errors & Generic Arduino Fallback (-10):
+     - src/bava_dict.c:170 omits `bava_crit_key_t key =`, breaking L173 on ARM/AVR/Zephyr.
+     - src/bava_tx.c:95, 97, 328, 352 use `BAVA_CRIT_ENTER` / `BAVA_CRIT_EXIT` instead of `BAVA_CRITICAL_*`.
+     - Note: Generic `#elif defined(ARDUINO)` branch (include/bava.h:205-208, 232-235, e.g., ESP8266)
+       still uses unconditional `noInterrupts()`/`interrupts()`, though ARM/AVR/Zephyr are properly fixed.
+
+--------------------------------------------------------------------------------
+[HIGH-03] Missing Delimiter-Time COBS Block Verification (`cobs_distance != 1`)
+Status: REGRESSED / BROKEN  |  Score: 0 / 100 (Weighted: 0.0 / 10.0)
+--------------------------------------------------------------------------------
+Original Defect:
+  On 0x00 delimiter arrival in BAVA_STATE_VERIFY_DELIMITER, bava_process_byte() checked only
+  CRC-16 and never verified `cobs_distance == 1U`.
+
+Current Code Observed (src/bava_state.c:12-15, 76-79):
+  if (bava_handle->rx_state == BAVA_STATE_VERIFY_DELIMITER)
+  {
+      if (bava_handle->incoming_crc == bava_handle->current_crc & bava_handle->cobs_distance != 1)
+      { ... }
+      else
+      {
+          bava_handle->stats.gate4_crc++;
+      }
+  }
+
+Deep Analysis:
+  1. Inverted Condition Rejects All Valid Frames:
+     When a valid COBS-encoded frame reaches its terminating `0x00` byte, every preceding byte
+     in the final block decremented `cobs_distance` down to `1U`. Because line 14 checks
+     `bava_handle->cobs_distance != 1`, EVERY valid frame evaluates FALSE and is discarded into
+     `gate4_crc++` at L78, while only frames with a wrong `cobs_distance` could pass!
+  2. Bitwise `&` & Misattributed Gate Counter:
+     Line 14 uses bitwise `&` instead of `&&` (triggering `-Wparentheses`) and shares the `else`
+     branch (`gate4_crc++`) rather than recording `gate2_cobs++` on a COBS boundary failure.
+     (Meanwhile, `gate2_cobs` at src/bava_state.c:201 remains unreachable dead code.)
+
+--------------------------------------------------------------------------------
+[HIGH-04] Broken COBS `0xFF` Continuation Block Decoding If `BAVA_MAX_PAYLOAD >= 248`
+Status: PARTIAL (Introduces Cross-Frame State Leakage Regression)  |  Score: 35 / 100 (Weighted: 3.5 / 10.0)
+--------------------------------------------------------------------------------
+Original Defect:
+  bava_process_byte() always emitted `byte = 0x00` when `cobs_distance == 0`, breaking COBS
+  0xFF continuation blocks if BAVA_MAX_PAYLOAD >= 248; `rx_len` was `uint8_t`; and
+  `BAVA_RAW_FRAME_MAX_SIZE` used `+ 7U`.
+
+Current Code Observed:
+  - include/bava.h:97: Still `BAVA_RAW_FRAME_MAX_SIZE (BAVA_MAX_PAYLOAD + 7U)`.
+  - include/bava.h:136-139: Still `uint8_t rx_len; uint8_t rx_idx;`, added `bool is_cobs_distance_255;`.
+  - src/bava_state.c:91-99 (`BAVA_STATE_WAIT_OVERHEAD`):
+    Sets `bava_handle->cobs_distance = rx_byte;` — DOES NOT set or clear `is_cobs_distance_255`!
+  - src/bava_state.c:107-125:
+    if (bava_handle->cobs_distance == 0)
+    {
+        bool skip_zero = bava_handle->is_cobs_distance_255;
+        bava_handle->cobs_distance = rx_byte;
+        bava_handle->is_cobs_distance_255 = (rx_byte == 0xFF);
+        if (skip_zero) { return; }
+        byte = 0x00;
+    }
+
+Deep Analysis:
+  1. What Works (+35 pts):
+     Mid-frame `0xFF` COBS code bytes recorded at L115 suppress the implicit `0x00` on the
+     subsequent code byte via `skip_zero` (L117-119) without inserting a spurious byte.
+  2. Two Bugs in `is_cobs_distance_255` Initialization & Reset:
+     - Initial `0xFF` block fails: `BAVA_STATE_WAIT_OVERHEAD` (L91-98) never sets
+       `is_cobs_distance_255 = (rx_byte == 0xFF);`, so if the very first block in a large
+       frame starts with `0xFF`, a spurious `0x00` is STILL emitted after byte 254.
+     - Cross-frame state leak (Regression): `is_cobs_distance_255` is never cleared on `rx_byte == 0x00`
+       frame reset (L85), in `BAVA_STATE_WAIT_OVERHEAD` (L93), or in `bava_check_rx_timeout()`
+       (src/bava_tx.c:186). If a corrupted or aborted frame leaves `is_cobs_distance_255 == true`,
+       the NEXT clean frame skips its first implicit `0x00` byte, silently corrupting clean framing!
+  3. Unfixed Sizing Fields:
+     `rx_len` and `rx_idx` remain `uint8_t` (wrap if BAVA_MAX_PAYLOAD >= 256), and
+     `BAVA_RAW_FRAME_MAX_SIZE` remains `+ 7U`.
+
+--------------------------------------------------------------------------------
+[HIGH-05] TOCTOU Race Around `is_waiting_ack` Across Concurrent Callers
+Status: REGRESSED / PARTIAL (Introduces Permanent TX Mutex Deadlock)  |  Score: 20 / 100 (Weighted: 2.0 / 10.0)
+--------------------------------------------------------------------------------
+Original Defect:
+  `is_waiting_ack` was checked BEFORE `bava_tx_lock()` and not rechecked after acquiring the lock.
+
+Current Code Observed (src/bava_tx.c:88-104, 16-19, 328-334, 352-358):
+  - bava_internal_send_packet() acquires `bava_tx_lock(bava_handle)` (L89), then checks:
+      bava_crit_key_t key = BAVA_CRIT_ENTER(bava_handle);
+      bool busy = (expects_ack && bava_handle->is_waiting_ack);
+      BAVA_CRIT_EXIT(bava_handle, key);
+      if (expects_ack && busy)
+      {
+          return BAVA_STATUS_ERR_BUSY;   // <-- L102: NEVER CALLS bava_tx_unlock()!
+      }
+
+Deep Analysis:
+  1. Attempted Fix (+20 pts):
+     Moving the authoritative `is_waiting_ack` check inside `bava_tx_lock()` addresses the
+     pre-lock TOCTOU window in bava_internal_send_packet(), and pre-checks in `bava_send_read`
+     (L328) and `bava_send_raw_write` (L352) were wrapped in critical sections.
+  2. Severe Regression — TX Lock Leak / Permanent Deadlock (L100-103):
+     Returning `BAVA_STATUS_ERR_BUSY` at L102 WITHOUT calling `bava_tx_unlock(bava_handle)`
+     permanently leaks `tx_mutex` (ESP32 FreeRTOS / Zephyr `k_mutex`) or `tx_lock` (`#else`).
+     Any subsequent `bava_send_*` or `bava_poll()` TX response hangs forever (`portMAX_DELAY` /
+     `K_FOREVER`) or always returns `ERR_BUSY`.
+  3. Compilation Errors Blocking This Path:
+     - L16, L19 (`bava_tx_lock`): references `bava_handle->tx_locked` instead of `tx_lock`.
+     - L95, L97, L328, L352: calls undeclared `BAVA_CRIT_ENTER` / `BAVA_CRIT_EXIT`.
+     - L280 (`bava_send_write`): pre-check still lacks critical-section read (harmless only if L100 works).
+
+--------------------------------------------------------------------------------
+[HIGH-06] Outbound ACK Expectation State Armed Outside Critical Section
+Status: SOLVED (Target Logic Complete; Unit Compilation Blocked Elsewhere)  |  Score: 95 / 100 (Weighted: 9.5 / 10.0)
+--------------------------------------------------------------------------------
+Original Defect:
+  `waiting_ack_id`, `waiting_ack_cmd`, `tx_timestamp`, and `is_waiting_ack` were written outside
+  the critical section after reading `current_time_ms` (and cleared unguarded on failure/RX).
+
+Current Code Observed:
+  - src/bava_tx.c:142-151: `now_ms = current_time_ms`, `waiting_ack_id`, `waiting_ack_cmd`,
+    `tx_timestamp`, and `is_waiting_ack = true` are all assigned atomically inside a single
+    `BAVA_CRITICAL_ENTER` / `BAVA_CRITICAL_EXIT` block.
+  - src/bava_tx.c:165-170: Failure revert (`is_waiting_ack = false`) wrapped in CS.
+  - src/bava_state.c:39-44: RX ACK clear (`is_waiting_ack = false`) wrapped in CS.
+
+Deep Analysis:
+  Target logic directly resolves HIGH-06 with no splitting and no macro typo in these blocks
+  (uses `BAVA_CRITICAL_ENTER`/`EXIT` correctly). Minor `-5` deduction solely because other
+  functions in `src/bava_tx.c` currently fail to compile (`tx_locked`, `BAVA_CRIT_ENTER`, missing
+  `bava_crc_update` prototype).
+
+--------------------------------------------------------------------------------
+[HIGH-07] Split-Critical-Section TOCTOU Races in `bava_check_rx_timeout()` & `bava_tick()`
+Status: SOLVED (Target Logic Complete; Unit Compilation Blocked Elsewhere)  |  Score: 95 / 100 (Weighted: 9.5 / 10.0)
+--------------------------------------------------------------------------------
+Original Defect:
+  Both `bava_check_rx_timeout()` and `bava_tick()` copied timeout state in CS1, checked expiry
+  outside CS, re-entered CS2, and unconditionally reset `rx_state` / `is_waiting_ack`.
+
+Current Code Observed:
+  - src/bava_tx.c:178-199 (`bava_check_rx_timeout`): Checks `rx_state != BAVA_STATE_WAIT_OVERHEAD`
+    and `(current_time_ms - start_time) > BAVA_RX_TIMEOUT`, resets `rx_state`, increments
+    `stats.rx_timeouts++`, and sets `timed_out = true` all inside a single `BAVA_CRITICAL_ENTER` /
+    `BAVA_CRITICAL_EXIT` block (L182-192); invokes `error_callback` afterward (L194-197).
+  - src/bava_tx.c:250-275 (`bava_tick`): Updates `current_time_ms` in CS (L252-254), calls
+    `bava_check_rx_timeout`, then checks `is_waiting_ack && timeout`, captures `waiting_id`, clears
+    `is_waiting_ack = false`, and sets `timed_out = true` inside a single `BAVA_CRITICAL_ENTER` /
+    `BAVA_CRITICAL_EXIT` block (L261-269); invokes `error_callback` afterward (L271-274).
+
+Deep Analysis:
+  Both split-critical-section TOCTOU windows are completely closed. (Note: `rx_state` in
+  `bava_process_byte()` still needs full `rx_mux` coverage per CRITICAL-02, and unrelated lines in
+  `bava_tx.c` currently block compilation -> `-5`.)
+
+--------------------------------------------------------------------------------
+[HIGH-08] Torn Reads of `var_ptr` on Outbound `bava_send_write()` & `bava_cmd_read_request()`
+Status: PARTIAL (U16/U32 Fixed; RAW Structs Still Tear & NULL Unchecked)  |  Score: 45 / 100 (Weighted: 4.5 / 10.0)
+--------------------------------------------------------------------------------
+Original Defect:
+  Neither `bava_send_write()` nor `bava_cmd_read_request()` disabled interrupts/critical sections
+  around `var_ptr` reads (including U16/U32 `memcpy` and byte-by-byte RAW copy in
+  `bava_internal_send_packet()`), nor checked `var_ptr != NULL`.
+
+Current Code Observed:
+  - src/bava_tx.c:292-307 (`bava_send_write` U16/U32) & L388-402 (`bava_cmd_read_request` U16/U32):
+    `memcpy(&temp_val, var_ptr, ...)` now executes inside `BAVA_CRITICAL_ENTER` / `EXIT`.
+  - src/bava_tx.c:309-315 (`bava_send_write` `else` RAW branch) & L403-409 (`bava_cmd_read_request` RAW):
+    bava_crit_key_t key = BAVA_CRITICAL_ENTER(bava_handle);
+    const uint8_t* payload = (const uint8_t *)bava_handle->variables[i].var_ptr;
+    BAVA_CRITICAL_EXIT(bava_handle,key);
+    return bava_internal_send_packet(bava_handle, BAVA_WRITE, id, payload, len);
+
+Deep Analysis:
+  1. Scalar U16/U32 Fixed (+45 pts): Multi-byte scalar endian copies into stack `temp_val` are atomic.
+  2. Multi-Byte `BAVA_TYPE_RAW` Still Completely Unprotected:
+     In both `else` branches, entering CS only protects reading the 4-byte `var_ptr` address.
+     `BAVA_CRITICAL_EXIT` runs BEFORE `bava_internal_send_packet()` copies `payload[0..len-1]` at
+     src/bava_tx.c:122-129! Any ISR or concurrent core updating a `BAVA_TYPE_RAW` struct (such as
+     the 32-byte benchmark struct) causes multi-byte tearing under a valid CRC-16.
+  3. Missing `var_ptr != NULL` Check:
+     Neither function validates `variables[i].var_ptr != NULL` before calling `memcpy()` in the
+     `U16`/`U32` branches (though `bava_register_var` normally rejects NULL pointers).
+
+--------------------------------------------------------------------------------
+[HIGH-09] Untagged `BAVA_WRITE_ACK` Enables Stale-ACK False Confirmation
+Status: UNSOLVED  |  Score: 0 / 100 (Weighted: 0.0 / 10.0)
+--------------------------------------------------------------------------------
+Original Defect:
+  `BAVA_WRITE_ACK` carries `[CMD][ID][LEN=1][STATUS]` with no transaction tag/sequence, allowing
+  a delayed ACK from an earlier timed-out write to ID X to falsely confirm a new write to ID X.
+
+Current Code Observed:
+  - include/bava.h:140-142: No sequence/tag field added to `bava_handle_t`.
+  - src/bava_tx.c:368-372: `bava_cmd_write_ack()` still emits 1 byte (`status_byte`).
+  - src/bava_state.c:40: Matches `waiting_ack_id == rx_id` and `(waiting_ack_cmd | 0x80) == rx_cmd`,
+    with no transaction sequence check.
+
+Deep Analysis:
+  Completely untouched. The stale-ACK confirmation loophole on same-ID retries after `BAVA_TX_TIMEOUT`
+  remains fully open.
+
+--------------------------------------------------------------------------------
+[HIGH-10] Dead Write-Only `waiting_ack_cmd` Causes Cross-Command ACK/Response Confusion
+Status: PARTIAL (ACK Clear Condition Fixed; Downstream Handlers Remain Unguarded)
+Score: 70 / 100 (Weighted: 7.0 / 10.0)
+--------------------------------------------------------------------------------
+Original Defect:
+  `waiting_ack_cmd` was written in `bava_internal_send_packet()` and never read anywhere; a
+  `BAVA_READ_RESP` for ID X could clear `is_waiting_ack` for a pending `BAVA_WRITE`, or vice versa.
+
+Current Code Observed (src/bava_state.c:39-44):
+  bava_crit_key_t key = BAVA_CRITICAL_ENTER(bava_handle);
+  if (bava_handle->is_waiting_ack &&
+      bava_handle->waiting_ack_id == bava_handle->rx_id &&
+      (bava_handle->waiting_ack_cmd|0x80) == bava_handle->rx_cmd)
+  {
+      bava_handle->is_waiting_ack = false;
+  }
+  BAVA_CRITICAL_EXIT(bava_handle,key);
+
+Deep Analysis:
+  1. Solved (+70 pts): `waiting_ack_cmd` is now consumed. Since `BAVA_READ` (0x01) | 0x80 ==
+     `BAVA_READ_RESP` (0x81) and `BAVA_WRITE` (0x02) | 0x80 == `BAVA_WRITE_ACK` (0x82), a cross-
+     command reply no longer falsely clears `is_waiting_ack`.
+  2. Unfixed Downstream Fall-Through (-30 pts): Lines 46-74 remain outside the guard! Thus, while
+     a stray `BAVA_READ_RESP` during a pending `BAVA_WRITE` (same ID) no longer clears `is_waiting_ack`,
+     it still falls through to line 71 and executes `bava_internal_update()`, mutating RAM (and a stray
+     `BAVA_WRITE_ACK` during a pending `BAVA_READ` still increments `ack_ok_received` at L53).
+
+--------------------------------------------------------------------------------
+[HIGH-11] Unsolicited / Late Responses Mutate Stats, Fire Callbacks & Write Memory
+Status: UNSOLVED  |  Score: 0 / 100 (Weighted: 0.0 / 10.0)
+--------------------------------------------------------------------------------
+Original Defect:
+  Lines `44-72` of `src/bava_state.c` executed unconditionally regardless of `is_waiting_ack` or ID match.
+
+Current Code Observed (src/bava_state.c:39-75):
+  `is_waiting_ack && ...` inside L39-44 still guards ONLY clearing `is_waiting_ack = false`.
+  Lines 46-74 (`ack_ok_received++`, `error_callback()`, and `(void)bava_internal_update(...)`)
+  remain completely unguarded.
+
+Deep Analysis:
+  Zero changes to lines 46-74. Late or unsolicited `BAVA_WRITE_ACK` frames still increment
+  `stats.ack_ok_received` / trigger `error_callback`, and unsolicited `BAVA_READ_RESP` frames
+  still invoke `bava_internal_update()`.
+
+--------------------------------------------------------------------------------
+[HIGH-12] Missing `NULL` Pointer Guards in Public Entry Points
+Status: UNSOLVED  |  Score: 0 / 100 (Weighted: 0.0 / 10.0)
+--------------------------------------------------------------------------------
+Original Defect:
+  `bava_init`, `bava_var_updated`, `bava_var_clear_update_status`, and `bava_process_byte`
+  dereferenced `bava_handle` without checking `!= NULL`.
+
+Current Code Observed:
+  - src/bava_dict.c:6-9 (`bava_init`): Immediate `memset(bava_handle, 0, sizeof(bava_handle_t));`.
+  - src/bava_dict.c:80-90 (`bava_var_updated`): Immediate `bava_handle->var_count`.
+  - src/bava_dict.c:93-103 (`bava_var_clear_update_status`): Immediate `bava_handle->var_count`.
+  - src/bava_state.c:7-12 (`bava_process_byte`): Immediate `bava_handle->rx_state`.
+
+Deep Analysis:
+  None of the four functions gained `NULL` guards. Passing `NULL` causes immediate NULL-pointer
+  dereference.
+
+--------------------------------------------------------------------------------
+[HIGH-13] Strict `-std=c99` Violation via `<stdatomic.h>` (C11 Header)
+Status: PARTIAL (<stdatomic.h> Removed; Header Ordering & Missing Prototypes Break -std=c99)
+Score: 60 / 100 (Weighted: 6.0 / 10.0)
+--------------------------------------------------------------------------------
+Original Defect:
+  include/bava.h included C11 `<stdatomic.h>` / `<atomic>` and declared `atomic_flag tx_lock;`
+  (including an unused `#include <stdatomic.h>` under `__ZEPHYR__`).
+
+Current Code Observed:
+  - include/bava.h:1-24: `<stdatomic.h>` and `<atomic>` are completely removed.
+  - include/bava.h:174 & src/bava_tx.c:15-22: Replaced `atomic_flag` with `volatile bool tx_lock`
+    protected by `BAVA_CRITICAL_ENTER` / `BAVA_CRITICAL_EXIT`.
+
+Deep Analysis:
+  1. Solved (+60 pts): Eliminating `<stdatomic.h>` / `atomic_flag` removes the C11 dependency.
+  2. Remaining `-std=c99` Build Failures (-40 pts):
+     Verified directly with `gcc -std=c99 -Wall -Wextra -fsyntax-only -Iinclude src/*.c`:
+     - `include/bava.h:20` places `#include <stdint.h>` AFTER `typedef uint8_t bava_crit_key_t;` (L17)
+       and ARM `uint32_t` (L12), causing immediate `unknown type name 'uint8_t'` in every `.c` file.
+     - Removing `bava_crc_update`, `bava_cmd_write_ack`, and `bava_cmd_read_request` from
+       include/bava.h without declaring them in an internal header (or before callers in C99, which
+       forbids implicit function declarations) triggers `-std=c99` errors at `bava_state.c:145`
+       and `bava_tx.c:116, 236, 241`.
+
+--------------------------------------------------------------------------------
+[HIGH-14] Zero-Heap Invariant Violated on CMSIS-RTOS (`osMutexNew` Dynamic Alloc)
+Status: SOLVED (By Removing CMSIS-RTOS Mutex Branch; Trade-off & `#else` Typo Remain)
+Score: 80 / 100 (Weighted: 8.0 / 10.0)
+--------------------------------------------------------------------------------
+Original Defect:
+  src/bava_dict.c:17-19 called `osMutexNew()` with `cb_mem = NULL, cb_size = 0U`, violating the
+  zero-heap invariant on CMSIS-RTOSv2 without checking for NULL return.
+
+Current Code Observed:
+  - include/bava.h:164-179, src/bava_dict.c:12-21, src/bava_tx.c:1-36:
+    The CMSIS-RTOS `osMutexId_t` / `osMutexNew()` / `osMutexAcquire()` branch was removed completely.
+    Remaining synchronization targets are strictly static-memory: `ESP_PLATFORM` uses
+    `xSemaphoreCreateMutexStatic(&tx_mutex_buffer)`, `__ZEPHYR__` uses embedded `struct k_mutex`,
+    and STM32/ARM/bare-metal falls into `#else` (`volatile bool tx_lock`).
+
+Deep Analysis:
+  1. Solved (+80 pts): Dynamic RTOS heap allocation via `osMutexNew()` is completely eliminated.
+  2. Trade-off & Fallback Defect (-20 pts): Instead of supplying static `cb_mem` to `osMutexNew`,
+     blocking RTOS mutex support for CMSIS-RTOS threads was dropped (threads falling through to
+     `#else` fail immediately with `BAVA_STATUS_ERR_BUSY` instead of waiting), and the `#else`
+     branch of `bava_tx_lock()` fails to compile (`tx_locked` typo at `src/bava_tx.c:16, 19`).
+
+================================================================================
+PRIORITY REMEDIATION CHECKLIST (NEXT STEPS TO REACH 100%)
+================================================================================
+1. Restore Clean Compilation First:
+   - Move `#include <stdint.h>`, `<stdbool.h>`, `<stddef.h>` to top of `include/bava.h` (before L5);
+     restore `<freertos/FreeRTOS.h>`, `<freertos/semphr.h>` under `ESP_PLATFORM` and
+     `<zephyr/kernel.h>` under `__ZEPHYR__`.
+   - Fix `BAVA_READ_ONLY`/`BAVA_READ_WRITE` -> `BAVA_PERM_*` (`bava_dict.c:53`), add `bava_crit_key_t key =`
+     (`bava_dict.c:170`), fix `tx_locked` -> `tx_lock` (`bava_tx.c:16, 19`), fix `BAVA_CRIT_*` ->
+     `BAVA_CRITICAL_*` (`bava_tx.c:95, 97, 328, 352`), fix `const` cast in `bava_get_stats`
+     (either non-const handle parameter or internal cast only for lock), and declare `bava_crc_update`
+     + `bava_cmd_*` via internal header / forward prototypes.
+2. Fix Critical Runtime Regressions Immediately:
+   - CRITICAL-01 / HIGH-01: In `bava_register_var()`, check lower nibble `((permissions & 0x0FU) != BAVA_PERM_READ_ONLY && (permissions & 0x0FU) != BAVA_PERM_READ_WRITE)` (and valid type bits). In `bava_internal_update()`, check `(permissions & 0x0FU) != BAVA_PERM_READ_WRITE` -> return `BAVA_STATUS_ERR_RO` (fail-closed + mask-safe).
+   - HIGH-03: In `bava_state.c:14`, check `cobs_distance == 1U` separately with `&&`, and increment `stats.gate2_cobs++` on mismatch.
+   - HIGH-05: Call `bava_tx_unlock(bava_handle);` before returning `BAVA_STATUS_ERR_BUSY` at `bava_tx.c:102`.
+   - HIGH-04: Set `is_cobs_distance_255 = (rx_byte == 0xFFU)` in `WAIT_OVERHEAD` and clear it on every frame boundary/timeout; widen `rx_len`/`rx_idx` to `uint16_t` if `BAVA_MAX_PAYLOAD >= 256` is supported.
+3. Close Remaining Concurrency, Protocol & Hygiene Gaps:
+   - HIGH-08: Copy `RAW` `var_ptr` payload bytes inside `BAVA_CRITICAL_ENTER`/`EXIT` directly into `tx_buffer` (or a stack buffer) before calling `bava_internal_send_packet()`, and guard `var_ptr != NULL`.
+   - HIGH-09 / HIGH-10 / HIGH-11: Capture `bool matched = ...` inside `bava_state.c:39-44` and gate lines `46-74` on `matched`, and add an explicit 1-byte transaction sequence tag for `WRITE`/`WRITE_ACK`.
+   - CRITICAL-02: Protect `stats.*`, `rx_state`, and `pending_*` updates inside `bava_process_byte()` with `BAVA_CRITICAL_ENTER`/`EXIT`.
+   - HIGH-12: Add `if (bava_handle == NULL) return ...;` to `bava_init`, `bava_var_updated`, `bava_var_clear_update_status`, `bava_process_byte`.
+

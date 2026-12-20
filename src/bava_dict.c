@@ -13,20 +13,11 @@ void bava_init(bava_handle_t* bava_handle, bava_tx_cb_t bava_tx_callback)
     bava_handle->tx_mutex = xSemaphoreCreateMutexStatic(&bava_handle->tx_mutex_buffer);
     portMUX_TYPE mux = portMUX_INITIALIZER_UNLOCKED;
     bava_handle->rx_mux = mux;
-#elif defined(USE_HAL_DRIVER) && defined(osCMSIS)
-    const osMutexAttr_t tx_mutex_attr = { "bava_tx_mutex", osMutexPrioInherit, NULL, 0U };
-    bava_handle->tx_mutex = osMutexNew(&tx_mutex_attr);
 #elif defined(__ZEPHYR__)
     k_mutex_init(&bava_handle->tx_mutex);
     k_spinlock_init(&bava_handle->rx_lock);
-#elif defined(ARDUINO)
-    atomic_flag_clear(&bava_handle->tx_lock);
-    bava_handle->yield_callback = NULL;
 #else
-    atomic_flag_clear(&bava_handle->tx_lock);
-    bava_handle->yield_callback = NULL;
-    bava_handle->enter_critical = NULL;
-    bava_handle->exit_critical = NULL;
+    bava_handle->tx_lock = false;
 #endif
 }
 
@@ -59,7 +50,10 @@ bool bava_register_var(bava_handle_t* bava_handle, uint8_t id, void* variable_po
         }
     }
 
-    if (permissions != BAVA_READ_ONLY|BAVA_TYPE_U16 || permissions != BAVA_READ_ONLY|BAVA_TYPE_U32 || permissions != BAVA_READ_ONLY || permissions != BAVA_READ_WRITE|BAVA_TYPE_U16 || permissions != BAVA_READ_WRITE|BAVA_TYPE_U32 || permissions != BAVA_READ_WRITE)
+    uint8_t access_perm = (uint8_t)(permissions & BAVA_PERM_MASK);
+    uint8_t type_perm   = (uint8_t)(permissions & BAVA_TYPE_MASK);
+    if ((access_perm != BAVA_PERM_READ_ONLY && access_perm != BAVA_PERM_READ_WRITE) ||
+        (type_perm != BAVA_TYPE_RAW && type_perm != BAVA_TYPE_U16 && type_perm != BAVA_TYPE_U32))
     {
         return false;
     }
@@ -88,27 +82,43 @@ void bava_set_error_callback(bava_handle_t* bava_handle, bava_error_cb_t error_c
 // Check the updated status
 bool bava_var_updated(bava_handle_t* bava_handle, uint8_t id)
 {
+    if (bava_handle == NULL)
+    {
+        return false;
+    }
+
+    bool updated = false;
+    bava_crit_key_t key = BAVA_CRITICAL_ENTER(bava_handle);
     for (uint8_t i = 0; i < bava_handle->var_count; i++)
     {
         if (bava_handle->variables[i].id == id)
         {
-            return bava_handle->variables[i].updated;  
+            updated = bava_handle->variables[i].updated;
+            break;
         }
     }
-    return false;
+    BAVA_CRITICAL_EXIT(bava_handle, key);
+    return updated;
 }
 
 // Clear the update status
 void bava_var_clear_update_status(bava_handle_t* bava_handle, uint8_t id)
 {
+    if (bava_handle == NULL)
+    {
+        return;
+    }
+
+    bava_crit_key_t key = BAVA_CRITICAL_ENTER(bava_handle);
     for (uint8_t i = 0; i < bava_handle->var_count; i++)
     {
         if (bava_handle->variables[i].id == id)
         {
             bava_handle->variables[i].updated = false;
-            return;
+            break;
         }
     }
+    BAVA_CRITICAL_EXIT(bava_handle, key);
 }
 
 // Thread-safe / ISR-safe read of dictionary variable to prevent data tearing
@@ -151,8 +161,8 @@ bava_status_t bava_internal_update(bava_handle_t* bava_handle, uint8_t id, const
     {
         if (bava_handle->variables[i].id == id)
         {
-            // 1. Permission Check: reject write to read-only variable
-            if (bava_handle->variables[i].permissions == BAVA_PERM_READ_ONLY|BAVA_TYPE_U16 ||bava_handle->variables[i].permissions == BAVA_PERM_READ_ONLY|BAVA_TYPE_U32 || bava_handle->variables[i].permissions == BAVA_PERM_READ_ONLY)
+            // 1. Permission Check: fail-closed lower-nibble check preserves Gate 5 across all type flags
+            if ((bava_handle->variables[i].permissions & BAVA_PERM_MASK) != BAVA_PERM_READ_WRITE)
             {
                 return BAVA_STATUS_ERR_RO;
             }
@@ -168,38 +178,29 @@ bava_status_t bava_internal_update(bava_handle_t* bava_handle, uint8_t id, const
                 return BAVA_STATUS_ERR_NOT_FOUND;
             }
 
-            // 3. Update dictionary variable inside IRQ-disabled critical section to prevent data tearing
+            // 3. Stage endianness conversion outside critical section, then commit atomically under lock
+            uint16_t temp_u16;
+            uint32_t temp_u32;
+            const void* src_ptr = payload;
             uint8_t type_flag = (uint8_t)(bava_handle->variables[i].permissions & BAVA_TYPE_MASK);
+
             if (type_flag == BAVA_TYPE_U16 && size == 2U)
             {
-                uint16_t temp_val;
-                memcpy(&temp_val, payload, sizeof(temp_val));
-                temp_val = bava_ntohs(temp_val);
-
-                BAVA_CRITICAL_ENTER(bava_handle);
-                memcpy(bava_handle->variables[i].var_ptr, &temp_val, sizeof(temp_val));
-                bava_handle->variables[i].updated = true;
-                BAVA_CRITICAL_EXIT(bava_handle,key);
-                
+                memcpy(&temp_u16, payload, sizeof(temp_u16));
+                temp_u16 = bava_ntohs(temp_u16);
+                src_ptr = &temp_u16;
             }
             else if (type_flag == BAVA_TYPE_U32 && size == 4U)
             {
-                uint32_t temp_val;
-                memcpy(&temp_val, payload, sizeof(temp_val));
-                temp_val = bava_ntohl(temp_val);
+                memcpy(&temp_u32, payload, sizeof(temp_u32));
+                temp_u32 = bava_ntohl(temp_u32);
+                src_ptr = &temp_u32;
+            }
 
-                bava_crit_key_t key = BAVA_CRITICAL_ENTER(bava_handle);
-                memcpy(bava_handle->variables[i].var_ptr, &temp_val, sizeof(temp_val));
-                bava_handle->variables[i].updated = true;
-                BAVA_CRITICAL_EXIT(bava_handle, key);
-            }
-            else
-            {
-                bava_crit_key_t key = BAVA_CRITICAL_ENTER(bava_handle);
-                memcpy(bava_handle->variables[i].var_ptr, payload, (size_t)size);
-                bava_handle->variables[i].updated = true;
-                BAVA_CRITICAL_EXIT(bava_handle,key);
-            }
+            bava_crit_key_t key = BAVA_CRITICAL_ENTER(bava_handle);
+            memcpy(bava_handle->variables[i].var_ptr, src_ptr, (size_t)size);
+            bava_handle->variables[i].updated = true;
+            BAVA_CRITICAL_EXIT(bava_handle, key);
 
             return BAVA_STATUS_OK;
         }
@@ -215,9 +216,10 @@ void bava_get_stats(const bava_handle_t* bava_handle, bava_gate_stats_t* out_sta
         return;
     }
 
-    bava_crit_key_t key = BAVA_CRITICAL_ENTER(bava_handle);
+    bava_handle_t* lock_handle = (bava_handle_t*)bava_handle;
+    bava_crit_key_t key = BAVA_CRITICAL_ENTER(lock_handle);
     memcpy(out_stats, &bava_handle->stats, sizeof(bava_gate_stats_t));
-    BAVA_CRITICAL_EXIT(bava_handle,key);
+    BAVA_CRITICAL_EXIT(lock_handle, key);
 }
 
 void bava_reset_stats(bava_handle_t* bava_handle)
