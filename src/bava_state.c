@@ -1,9 +1,15 @@
 #include "bava.h"
 
 extern bava_status_t bava_internal_update(bava_handle_t* bava_handle, uint8_t id, const uint8_t* payload, uint8_t size);
-extern void bava_cmd_read_request(bava_handle_t* bava_handle, uint8_t id);
-extern void bava_cmd_write_ack(bava_handle_t* bava_handle, uint8_t id, bava_status_t status);
 extern uint16_t bava_crc_update(uint16_t crc, uint8_t data);
+
+/* Must be called while holding BAVA_CRITICAL_ENTER(bava_handle) */
+static inline void bava_rx_reset_to_overhead(bava_handle_t* bava_handle)
+{
+    bava_handle->rx_state = BAVA_STATE_WAIT_OVERHEAD;
+    bava_handle->is_cobs_distance_255 = false;
+    bava_handle->start_time = bava_handle->current_time_ms;
+}
 
 void bava_process_byte(bava_handle_t* bava_handle, uint8_t rx_byte)
 {
@@ -17,17 +23,16 @@ void bava_process_byte(bava_handle_t* bava_handle, uint8_t rx_byte)
         bool invoke_error_cb = false;
         bava_status_t cb_status = BAVA_STATUS_OK;
         bool update_read_resp = false;
+        bava_crit_key_t key = BAVA_CRITICAL_ENTER(bava_handle);
         bava_rx_state_t state_snapshot = bava_handle->rx_state;
 
         if (state_snapshot == BAVA_STATE_VERIFY_DELIMITER)
         {
             if (bava_handle->cobs_distance != 1U)
             {
-                bava_crit_key_t key = BAVA_CRITICAL_ENTER(bava_handle);
+                
                 bava_handle->stats.gate2_cobs++;
-                bava_handle->rx_state = BAVA_STATE_WAIT_OVERHEAD;
-                bava_handle->is_cobs_distance_255 = false;
-                bava_handle->start_time = bava_handle->current_time_ms;
+                bava_rx_reset_to_overhead(bava_handle);
                 BAVA_CRITICAL_EXIT(bava_handle, key);
                 return;
             }
@@ -36,8 +41,9 @@ void bava_process_byte(bava_handle_t* bava_handle, uint8_t rx_byte)
             {
                 if (bava_handle->rx_cmd == BAVA_WRITE)
                 {
+                    BAVA_CRITICAL_EXIT(bava_handle, key);
                     bava_status_t status = bava_internal_update(bava_handle, bava_handle->rx_id, bava_handle->rx_payload, bava_handle->rx_len);
-                    bava_crit_key_t key = BAVA_CRITICAL_ENTER(bava_handle);
+                    key = BAVA_CRITICAL_ENTER(bava_handle);
                     if (status == BAVA_STATUS_OK) {
                         bava_handle->stats.rx_committed_ok++;
                     } else if (status == BAVA_STATUS_ERR_RO) {
@@ -50,37 +56,30 @@ void bava_process_byte(bava_handle_t* bava_handle, uint8_t rx_byte)
                     bava_handle->pending_ack_id = bava_handle->rx_id;
                     bava_handle->pending_ack_status = status;
                     bava_handle->pending_ack_tx = true;
-                    bava_handle->rx_state = BAVA_STATE_WAIT_OVERHEAD;
-                    bava_handle->is_cobs_distance_255 = false;
-                    bava_handle->start_time = bava_handle->current_time_ms;
+                    bava_rx_reset_to_overhead(bava_handle);
                     BAVA_CRITICAL_EXIT(bava_handle, key);
                     return;
                 }
                 else if (bava_handle->rx_cmd == BAVA_READ)
                 {
-                    bava_crit_key_t key = BAVA_CRITICAL_ENTER(bava_handle);
                     bava_handle->pending_read_resp_id = bava_handle->rx_id;
                     bava_handle->pending_read_resp_tx = true;
-                    bava_handle->rx_state = BAVA_STATE_WAIT_OVERHEAD;
-                    bava_handle->is_cobs_distance_255 = false;
-                    bava_handle->start_time = bava_handle->current_time_ms;
+                    bava_rx_reset_to_overhead(bava_handle);
                     BAVA_CRITICAL_EXIT(bava_handle, key);
                     return;
                 }
                 else if (bava_handle->rx_cmd == BAVA_WRITE_ACK || bava_handle->rx_cmd == BAVA_READ_RESP)
                 {
                     bool matched = false;
-                    bava_crit_key_t key = BAVA_CRITICAL_ENTER(bava_handle);
                     if (bava_handle->is_waiting_ack && bava_handle->waiting_ack_id == bava_handle->rx_id && (bava_handle->waiting_ack_cmd | 0x80U) == bava_handle->rx_cmd)
                     {
                         bava_handle->is_waiting_ack = false;
                         matched = true;
                     }
 
-                    if(!matched)
+                    if (!matched)
                     {
-                        bava_handle->rx_state = BAVA_STATE_WAIT_OVERHEAD;
-                        bava_handle->is_cobs_distance_255 = false;
+                        bava_rx_reset_to_overhead(bava_handle);
                         BAVA_CRITICAL_EXIT(bava_handle, key);
                         return;
                     }
@@ -100,6 +99,11 @@ void bava_process_byte(bava_handle_t* bava_handle, uint8_t rx_byte)
                                 cb_status = ack_status;
                             }
                         }
+                        else
+                        {
+                            invoke_error_cb = true;
+                            cb_status = BAVA_ERR_INVALID_PAYLOAD_LENGTH;
+                        }
                     }
                     else
                     {
@@ -114,44 +118,58 @@ void bava_process_byte(bava_handle_t* bava_handle, uint8_t rx_byte)
                         }
                     }
 
-                    bava_handle->rx_state = BAVA_STATE_WAIT_OVERHEAD;
-                    bava_handle->is_cobs_distance_255 = false;
-                    bava_handle->start_time = bava_handle->current_time_ms;
+                    bava_rx_reset_to_overhead(bava_handle);
                     BAVA_CRITICAL_EXIT(bava_handle, key);
+                    
+                    if (update_read_resp)
+                    {
+                        bava_status_t status = bava_internal_update(bava_handle, bava_handle->rx_id, bava_handle->rx_payload, bava_handle->rx_len);
+                        if (status != BAVA_STATUS_OK)
+                        {
+                            bava_crit_key_t stat_key = BAVA_CRITICAL_ENTER(bava_handle);
+                            if (status == BAVA_STATUS_ERR_RO) {
+                                bava_handle->stats.gate5_ro++;
+                            } else if (status == BAVA_STATUS_ERR_SIZE) {
+                                bava_handle->stats.gate5_size++;
+                            } else if (status == BAVA_STATUS_ERR_NOT_FOUND) {
+                                bava_handle->stats.gate5_not_found++;
+                            }
+                            BAVA_CRITICAL_EXIT(bava_handle, stat_key);
 
+                            invoke_error_cb = true;
+                            cb_status = status;
+                        }
+                    }
+                    
                     if (invoke_error_cb && (bava_handle->error_callback != NULL))
                     {
                         bava_handle->error_callback(bava_handle->rx_id, cb_status);
                     }
-                    else if (update_read_resp)
-                    {
-                        (void)bava_internal_update(bava_handle, bava_handle->rx_id, bava_handle->rx_payload, bava_handle->rx_len);
-                    }
+                    return;
+                }
+                else
+                {
+                    bava_rx_reset_to_overhead(bava_handle);
+                    BAVA_CRITICAL_EXIT(bava_handle, key);
                     return;
                 }
             }
             else
             {
-                bava_crit_key_t key = BAVA_CRITICAL_ENTER(bava_handle);
                 bava_handle->stats.gate4_crc++;
-                bava_handle->rx_state = BAVA_STATE_WAIT_OVERHEAD;
-                bava_handle->is_cobs_distance_255 = false;
-                bava_handle->start_time = bava_handle->current_time_ms;
+                bava_rx_reset_to_overhead(bava_handle);
                 BAVA_CRITICAL_EXIT(bava_handle, key);
                 return;
             }
         }
 
-        bava_crit_key_t key = BAVA_CRITICAL_ENTER(bava_handle);
         if (state_snapshot != BAVA_STATE_VERIFY_DELIMITER &&
             state_snapshot != BAVA_STATE_WAIT_OVERHEAD &&
             state_snapshot != BAVA_STATE_WAIT_ZERO)
         {
             bava_handle->stats.gate1_frame_bound++;
         }
-        bava_handle->rx_state = BAVA_STATE_WAIT_OVERHEAD;
-        bava_handle->is_cobs_distance_255 = false;
-        bava_handle->start_time = bava_handle->current_time_ms;
+        bava_rx_reset_to_overhead(bava_handle);
         BAVA_CRITICAL_EXIT(bava_handle, key);
         return;
     }
@@ -221,7 +239,7 @@ void bava_process_byte(bava_handle_t* bava_handle, uint8_t rx_byte)
              bava_handle->rx_idx = 0;
              bava_handle->current_crc = bava_crc_update(bava_handle->current_crc, byte);
 
-             if (bava_handle->rx_len > BAVA_MAX_PAYLOAD) {
+             if (BAVA_EXCEEDS_MAX_PAYLOAD(bava_handle->rx_len)) {
                 bava_crit_key_t key = BAVA_CRITICAL_ENTER(bava_handle);
                 bava_handle->stats.gate3_header++;
                 bava_handle->rx_state = BAVA_STATE_WAIT_ZERO;
@@ -264,15 +282,8 @@ void bava_process_byte(bava_handle_t* bava_handle, uint8_t rx_byte)
              BAVA_CRITICAL_EXIT(bava_handle, key);
              break;
         }
-        case BAVA_STATE_WAIT_ZERO:
-        case BAVA_STATE_WAIT_OVERHEAD:
         default:
-        {
-             bava_crit_key_t key = BAVA_CRITICAL_ENTER(bava_handle);
-             bava_handle->stats.gate2_cobs++;
-             bava_handle->rx_state = BAVA_STATE_WAIT_ZERO;
-             BAVA_CRITICAL_EXIT(bava_handle, key);
+             /* BAVA_STATE_WAIT_ZERO and BAVA_STATE_WAIT_OVERHEAD return before switch */
              break;
-        }
     }
 }
