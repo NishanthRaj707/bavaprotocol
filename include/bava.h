@@ -1,46 +1,19 @@
 #ifndef BAVA_H
 #define BAVA_H
 
-#ifdef ESP_PLATFORM
-    #if defined(ARDUINO) && __has_include(<Arduino.h>)
-    #include <Arduino.h>
+#include <stdint.h>
+#include <stdbool.h>
+#include <stddef.h>
+
+#if defined(ESP_PLATFORM)
+    #if defined(ARDUINO) && defined(__has_include) && __has_include(<Arduino.h>)
+        #include <Arduino.h>
     #endif
     #include "freertos/FreeRTOS.h"
     #include "freertos/semphr.h"
-    #include "freertos/task.h"
-#elif defined(USE_HAL_DRIVER) && defined(osCMSIS) 
-    #include "cmsis_os.h" 
-#elif defined(ARDUINO)
-    #if __has_include(<Arduino.h>)
-    #include <Arduino.h>
-    #endif
-    #if defined(__cplusplus)
-        #include <atomic>
-        using std::atomic_flag;
-    #else
-        #include <stdatomic.h>
-    #endif 
-#elif defined(__ZEPHYR__)
-    #include <zephyr/kernel.h>
-    #if defined(__cplusplus)
-        #include <atomic>
-        using std::atomic_flag;
-    #else
-        #include <stdatomic.h>
-    #endif
-#else
-    #if defined(__cplusplus)
-        #include <atomic>
-        using std::atomic_flag;
-    #else
-        #include <stdatomic.h>
-    #endif
-#endif
-
-//SMP CRITICAL SECTION 
-#if defined(ESP_PLATFORM)
     typedef uint8_t bava_crit_key_t;
 #elif defined(__ZEPHYR__)
+    #include <zephyr/kernel.h>
     typedef k_spinlock_key_t bava_crit_key_t;
 #elif defined(__ARM_ARCH_6M__) || defined(__ARM_ARCH_7M__) || \
       defined(__ARM_ARCH_7EM__) || defined(__ARM_ARCH_8M_BASE__) || \
@@ -50,20 +23,27 @@
     #include <avr/interrupt.h>
     typedef uint8_t bava_crit_key_t;
 #else
+    #if defined(ARDUINO) && defined(__has_include) && __has_include(<Arduino.h>)
+        #include <Arduino.h>
+    #endif
     typedef uint8_t bava_crit_key_t;
 #endif
-
-#include <stdint.h>
-#include <stdbool.h>
-#include <stddef.h>
 
 // CONFIGURATION
 #ifndef BAVA_MAX_VARIABLES
 #define BAVA_MAX_VARIABLES 32  // Maximum number of variables in the BAVA system
 #endif
 
+#if (BAVA_MAX_VARIABLES < 1) || (BAVA_MAX_VARIABLES > 255)
+#error "BAVA_MAX_VARIABLES must be in range 1..255 (fits uint8_t var_count without wraparound)"
+#endif
+
 #ifndef BAVA_MAX_PAYLOAD
 #define BAVA_MAX_PAYLOAD 32 // Maximum payload size for the bava message
+#endif
+
+#if (BAVA_MAX_PAYLOAD < 1) || (BAVA_MAX_PAYLOAD > 248)
+#error "BAVA_MAX_PAYLOAD must be in range 1..248 (keeps raw frame <= 253 B, single COBS block without 0xFF continuation)"
 #endif
 
 #ifndef BAVA_RX_TIMEOUT
@@ -102,6 +82,7 @@ typedef enum
 // PERMISSION FLAGS
 #define BAVA_PERM_READ_ONLY   0x01U
 #define BAVA_PERM_READ_WRITE  0x02U
+#define BAVA_PERM_MASK        0x0FU
 
 // Type metadata flags for multi-byte endianness conversion (bits 4..7)
 #define BAVA_TYPE_RAW         0x00U
@@ -129,7 +110,7 @@ typedef struct
 typedef bava_dict_entry_t bava_var_t;
 
 // BAVA MESSAGE STRUCTURE
-#define BAVA_RAW_FRAME_MAX_SIZE   (BAVA_MAX_PAYLOAD + 7U)
+#define BAVA_RAW_FRAME_MAX_SIZE   (BAVA_MAX_PAYLOAD + 5U)
 #define BAVA_COBS_FRAME_MAX_SIZE  (BAVA_RAW_FRAME_MAX_SIZE + (BAVA_RAW_FRAME_MAX_SIZE / 254U) + 2U)
 
 typedef enum
@@ -173,6 +154,7 @@ typedef struct
     uint8_t rx_len;
     uint8_t rx_idx;                 // Tracks bytes read into the payload buffer
     uint8_t cobs_distance;
+    bool is_cobs_distance_255;
     uint8_t rx_payload[BAVA_MAX_PAYLOAD];
 
     volatile uint8_t waiting_ack_id;       // The outbound request ID waiting for an ACK
@@ -205,16 +187,11 @@ typedef struct
     SemaphoreHandle_t tx_mutex;        // For bava_send_write
     StaticSemaphore_t tx_mutex_buffer; // Static storage for zero-heap FreeRTOS mutex
     portMUX_TYPE rx_mux;
-#elif defined(USE_HAL_DRIVER) && defined(osCMSIS)
-    osMutexId_t tx_mutex;       // STM32 CMSIS-RTOS Mutex
 #elif defined(__ZEPHYR__)
     struct k_mutex tx_mutex;    // Zephyr RTOS Mutex
     struct k_spinlock rx_lock;
-#elif defined(ARDUINO)
-    atomic_flag tx_lock;        // Atomic lock for Arduino targets
-    void (*yield_callback)(void);
 #else
-    atomic_flag tx_lock;
+    volatile bool tx_lock;
     // Allows bare-metal devs to pass a custom delay or watchdog reset
     void (*yield_callback)(void);
     void (*enter_critical)(void); // Manual fallback for bare metal
@@ -223,7 +200,7 @@ typedef struct
 
 } bava_handle_t;
 
-#ifndef BAVA_CRIT_ENTER
+#ifndef BAVA_CRITICAL_ENTER
 static inline bava_crit_key_t bava_crit_enter_default(bava_handle_t *h)
 {
     #if defined(ESP_PLATFORM)
@@ -287,7 +264,12 @@ static inline void bava_crit_exit_default(bava_handle_t *h, bava_crit_key_t key)
 #endif
 
 // PORTABLE ENDIANNESS HELPERS (Directive 6: No POSIX socket dependence)
-#if (defined(__BYTE_ORDER__) && (__BYTE_ORDER__ == __ORDER_BIG_ENDIAN__)) || \
+#if defined(BAVA_BIG_ENDIAN) && defined(BAVA_LITTLE_ENDIAN)
+#error "Define only one of BAVA_BIG_ENDIAN or BAVA_LITTLE_ENDIAN"
+#endif
+
+#if defined(BAVA_BIG_ENDIAN) || \
+    (defined(__BYTE_ORDER__) && defined(__ORDER_BIG_ENDIAN__) && (__BYTE_ORDER__ == __ORDER_BIG_ENDIAN__)) || \
     defined(__BIG_ENDIAN__) || defined(_BIG_ENDIAN)
 static inline uint16_t bava_htons(uint16_t val) {
     return val;
@@ -296,7 +278,9 @@ static inline uint16_t bava_htons(uint16_t val) {
 static inline uint32_t bava_htonl(uint32_t val) {
     return val;
 }
-#else
+#elif defined(BAVA_LITTLE_ENDIAN) || \
+      (defined(__BYTE_ORDER__) && defined(__ORDER_LITTLE_ENDIAN__) && (__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__)) || \
+      defined(__LITTLE_ENDIAN__) || defined(_LITTLE_ENDIAN)
 static inline uint16_t bava_htons(uint16_t val) {
     return (uint16_t)(((uint16_t)(val << 8U)) | ((uint16_t)(val >> 8U)));
 }
@@ -307,6 +291,8 @@ static inline uint32_t bava_htonl(uint32_t val) {
                       (((uint32_t)val >>  8U) & 0x0000FF00UL) |
                       (((uint32_t)val >> 24U) & 0x000000FFUL));
 }
+#else
+#error "Unable to detect target endianness; define BAVA_LITTLE_ENDIAN or BAVA_BIG_ENDIAN"
 #endif
 
 #define bava_ntohs(x) bava_htons(x)

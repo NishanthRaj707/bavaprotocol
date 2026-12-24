@@ -1,41 +1,30 @@
 #include "bava.h"
 #include <string.h>
 
-/* ========================================================================== */
-/*                       CENTRALIZED MUTEX / LOCK HELPERS                     */
-/* ========================================================================== */
+extern uint16_t bava_crc_update(uint16_t crc, uint8_t data);
+void bava_cmd_write_ack(bava_handle_t* bava_handle, uint8_t id, bava_status_t status);
+void bava_cmd_read_request(bava_handle_t* bava_handle, uint8_t id);
 
 static inline bool bava_tx_lock(bava_handle_t *bava_handle)
 {
 #ifdef ESP_PLATFORM
     BaseType_t ret = xSemaphoreTake(bava_handle->tx_mutex, portMAX_DELAY);
     return (ret == pdTRUE);
-#elif defined(USE_HAL_DRIVER) && defined(osCMSIS)
-    osStatus_t status = osMutexAcquire(bava_handle->tx_mutex, osWaitForever);
-    return (status == osOK);
+
 #elif defined(__ZEPHYR__)
     int ret = k_mutex_lock(&bava_handle->tx_mutex, K_FOREVER);
     return (ret == 0);
-#elif defined(ARDUINO)
-    uint32_t spin_count = 0U;
-    while (atomic_flag_test_and_set(&bava_handle->tx_lock)) {
-        yield();
-        if (++spin_count > 1000000UL) {
-            return false;
-        }
-    }
-    return true;
+
 #else
-    uint32_t spin_count = 0U;
-    while (atomic_flag_test_and_set(&bava_handle->tx_lock)) {
-        if (bava_handle->yield_callback != NULL) {
-            bava_handle->yield_callback();
-        }
-        if (++spin_count > 1000000UL) { // Prevent WDT starvation
-            return false;
-        }
+    bava_crit_key_t key = BAVA_CRITICAL_ENTER(bava_handle);
+    bool acquired = !bava_handle->tx_lock;
+    if (acquired)
+    {
+        bava_handle->tx_lock = true;
     }
-    return true;
+    BAVA_CRITICAL_EXIT(bava_handle, key);
+
+    return acquired;
 #endif
 }
 
@@ -43,20 +32,15 @@ static inline void bava_tx_unlock(bava_handle_t *bava_handle)
 {
 #ifdef ESP_PLATFORM
     xSemaphoreGive(bava_handle->tx_mutex);
-#elif defined(USE_HAL_DRIVER) && defined(osCMSIS)
-    osMutexRelease(bava_handle->tx_mutex);
 #elif defined(__ZEPHYR__)
     k_mutex_unlock(&bava_handle->tx_mutex);
-#elif defined(ARDUINO)
-    atomic_flag_clear(&bava_handle->tx_lock);
 #else
-    atomic_flag_clear(&bava_handle->tx_lock);
+    bava_crit_key_t key = BAVA_CRITICAL_ENTER(bava_handle);
+    bava_handle->tx_lock = false;
+    BAVA_CRITICAL_EXIT(bava_handle, key);
 #endif
 }
 
-/* ========================================================================== */
-/*                       INTERNAL TRANSMISSION ENGINE                         */
-/* ========================================================================== */
 //COBS encoding function
 static size_t tx_cobs_encode(bava_handle_t* bava_handle, size_t raw_length)
 {
@@ -96,7 +80,50 @@ static size_t tx_cobs_encode(bava_handle_t* bava_handle, size_t raw_length)
     return write_idx;
 }
 
-static bava_status_t bava_internal_send_packet(bava_handle_t *bava_handle, uint8_t cmd, uint8_t id, const uint8_t *payload, uint8_t len)
+/* Atomically snapshot registered variable bytes directly into tx_buffer payload slot
+ * under critical section (0 extra stack bytes, 0 extra copy, tear-free for RAW/U16/U32). */
+static bool bava_snapshot_var_to_tx_buf(bava_handle_t* bava_handle, uint8_t id, uint8_t* dst, uint8_t* out_len)
+{
+    for (uint8_t i = 0U; i < bava_handle->var_count; i++)
+    {
+        if (bava_handle->variables[i].id == id)
+        {
+            uint8_t len = bava_handle->variables[i].size;
+            const void* var_ptr = bava_handle->variables[i].var_ptr;
+            if (var_ptr == NULL || len > BAVA_MAX_PAYLOAD)
+            {
+                return false;
+            }
+
+            uint8_t type_flag = (uint8_t)(bava_handle->variables[i].permissions & BAVA_TYPE_MASK);
+
+            bava_crit_key_t key = BAVA_CRITICAL_ENTER(bava_handle);
+            memcpy(dst, var_ptr, (size_t)len);
+            BAVA_CRITICAL_EXIT(bava_handle, key);
+
+            if (type_flag == BAVA_TYPE_U16 && len == 2U)
+            {
+                uint16_t temp_val;
+                memcpy(&temp_val, dst, sizeof(temp_val));
+                temp_val = bava_htons(temp_val);
+                memcpy(dst, &temp_val, sizeof(temp_val));
+            }
+            else if (type_flag == BAVA_TYPE_U32 && len == 4U)
+            {
+                uint32_t temp_val;
+                memcpy(&temp_val, dst, sizeof(temp_val));
+                temp_val = bava_htonl(temp_val);
+                memcpy(dst, &temp_val, sizeof(temp_val));
+            }
+
+            *out_len = len;
+            return true;
+        }
+    }
+    return false;
+}
+
+static bava_status_t bava_internal_send_packet(bava_handle_t *bava_handle, uint8_t cmd, uint8_t id, const uint8_t *payload, uint8_t len, bool from_dict)
 {
     if (bava_handle == NULL)
     {
@@ -105,25 +132,54 @@ static bava_status_t bava_internal_send_packet(bava_handle_t *bava_handle, uint8
 
     bool expects_ack = ((cmd == BAVA_WRITE) || (cmd == BAVA_READ));
 
-    // Re-entrancy guard: if already awaiting an ACK, reject immediately (BUG-H04)
-    if (expects_ack && bava_handle->is_waiting_ack)
-    {
-        return BAVA_STATUS_ERR_BUSY;
-    }
-
     // 1. Acquire Centralized Hardware TX Lock BEFORE touching shared tx_buffer
     if (!bava_tx_lock(bava_handle))
     {
         return BAVA_STATUS_ERR_BUSY;
     }
 
-    uint16_t tx_idx = 0;
+    // Re-entrancy guard: if already awaiting an ACK, release TX lock before returning busy
+    if (expects_ack)
+    {
+        bava_crit_key_t key = BAVA_CRITICAL_ENTER(bava_handle);
+        bool busy = bava_handle->is_waiting_ack;
+        BAVA_CRITICAL_EXIT(bava_handle, key);
 
+        if (busy)
+        {
+            bava_tx_unlock(bava_handle);
+            return BAVA_STATUS_ERR_BUSY;
+        }
+    }
+
+    uint8_t payload_size = 0U;
+    if (from_dict)
+    {
+        if (!bava_snapshot_var_to_tx_buf(bava_handle, id, &bava_handle->tx_buffer[3], &payload_size))
+        {
+            if (cmd != BAVA_READ_RESP)
+            {
+                bava_tx_unlock(bava_handle);
+                return BAVA_STATUS_ERR_NOT_FOUND;
+            }
+            // ID not found in dictionary (fixes BUG-H06): send empty READ_RESP (len = 0)
+            payload_size = 0U;
+        }
+    }
+    else
+    {
+        if (payload != NULL && len > BAVA_MAX_PAYLOAD)
+        {
+            bava_tx_unlock(bava_handle);
+            return BAVA_STATUS_ERR_SIZE;
+        }
+        // Validate that if payload == NULL, payload_size is forced to 0 (fixes BUG-H07)
+        payload_size = (payload == NULL) ? 0U : len;
+    }
+
+    uint16_t tx_idx = 0U;
     bava_handle->tx_buffer[tx_idx++] = cmd;
     bava_handle->tx_buffer[tx_idx++] = id;
-
-    // Validate that if payload == NULL, payload_size is forced to 0 (fixes BUG-H07)
-    uint8_t payload_size = (payload == NULL) ? 0U : ((len > BAVA_MAX_PAYLOAD) ? BAVA_MAX_PAYLOAD : len);
     bava_handle->tx_buffer[tx_idx++] = payload_size;
 
     // Step-by-step CRC calculation matching RX engine in bava_state.c
@@ -132,13 +188,13 @@ static bava_status_t bava_internal_send_packet(bava_handle_t *bava_handle, uint8
     crc = bava_crc_update(crc, id);
     crc = bava_crc_update(crc, payload_size);
 
-    if (payload_size > 0U && payload != NULL)
+    for (uint8_t i = 0U; i < payload_size; i++)
     {
-        for (uint8_t i = 0U; i < payload_size; i++)
+        if (!from_dict)
         {
-            bava_handle->tx_buffer[tx_idx++] = payload[i];
-            crc = bava_crc_update(crc, payload[i]);
+            bava_handle->tx_buffer[tx_idx] = payload[i];
         }
+        crc = bava_crc_update(crc, bava_handle->tx_buffer[tx_idx++]);
     }
 
     uint8_t crc_low = (uint8_t)(crc & 0xFFU);
@@ -157,12 +213,13 @@ static bava_status_t bava_internal_send_packet(bava_handle_t *bava_handle, uint8
         uint32_t now_ms;
         bava_crit_key_t key = BAVA_CRITICAL_ENTER(bava_handle);
         now_ms = bava_handle->current_time_ms;
-        BAVA_CRITICAL_EXIT(bava_handle,key);
-
+        
         bava_handle->waiting_ack_id = id;
         bava_handle->waiting_ack_cmd = cmd;
         bava_handle->tx_timestamp = now_ms;
         bava_handle->is_waiting_ack = true;
+
+        BAVA_CRITICAL_EXIT(bava_handle,key);
     }
 
     // Hardware Transmission Callback execution while safely locked
@@ -178,7 +235,9 @@ static bava_status_t bava_internal_send_packet(bava_handle_t *bava_handle, uint8
         // If transmission cannot be dispatched, cleanly revert is_waiting_ack
         if (expects_ack)
         {
+            bava_crit_key_t key = BAVA_CRITICAL_ENTER(bava_handle);
             bava_handle->is_waiting_ack = false;
+            BAVA_CRITICAL_EXIT(bava_handle,key);
         }
         bava_tx_unlock(bava_handle);
         return BAVA_STATUS_ERR_BUSY;
@@ -189,33 +248,24 @@ static bava_status_t bava_internal_send_packet(bava_handle_t *bava_handle, uint8
     return BAVA_STATUS_OK;
 }
 
-/* ========================================================================== */
-/*                             PUBLIC API PIPELINE                            */
-/* ========================================================================== */
-
 static inline void bava_check_rx_timeout(bava_handle_t* bava_handle)
 {
-    uint32_t now_ms;
-    uint32_t rx_start;
-    bava_rx_state_t state;
+    bool timed_out = false;
 
     bava_crit_key_t key = BAVA_CRITICAL_ENTER(bava_handle);
-    now_ms = bava_handle->current_time_ms;
-    rx_start = bava_handle->start_time;
-    state = bava_handle->rx_state;
-    BAVA_CRITICAL_EXIT(bava_handle,key);
-
-    if ((state != BAVA_STATE_WAIT_OVERHEAD) && ((now_ms - rx_start) > BAVA_RX_TIMEOUT))
+    if ((bava_handle->rx_state != BAVA_STATE_WAIT_OVERHEAD) &&
+        ((bava_handle->current_time_ms - bava_handle->start_time) >= BAVA_RX_TIMEOUT))
     {
-        bava_crit_key_t key = BAVA_CRITICAL_ENTER(bava_handle);
         bava_handle->rx_state = BAVA_STATE_WAIT_OVERHEAD;
+        bava_handle->is_cobs_distance_255 = false;
         bava_handle->stats.rx_timeouts++;
-        BAVA_CRITICAL_EXIT(bava_handle,key);
+        timed_out = true;
+    }
+    BAVA_CRITICAL_EXIT(bava_handle, key);
 
-        if (bava_handle->error_callback != NULL)
-        {
-            bava_handle->error_callback(0U, BAVA_STATUS_ERR_TIMEOUT);
-        }
+    if (timed_out && (bava_handle->error_callback != NULL))
+    {
+        bava_handle->error_callback(0U, BAVA_STATUS_ERR_TIMEOUT);
     }
 }
 
@@ -271,35 +321,27 @@ void bava_tick(bava_handle_t* bava_handle, uint32_t system_tick_ms)
         return;
     }
 
-    // 1. Atomically update current_time_ms (fixes BUG-H03)
     bava_crit_key_t key = BAVA_CRITICAL_ENTER(bava_handle);
     bava_handle->current_time_ms = system_tick_ms;
-    BAVA_CRITICAL_EXIT();
+    BAVA_CRITICAL_EXIT(bava_handle, key);
 
-    // 2. Proactive RX Frame Inactivity Timeout Check (fixes BUG-K06 & BUG-H08)
     bava_check_rx_timeout(bava_handle);
 
-    // 3. Outbound TX ACK Timeout Check (atomic reads and clear)
-    bool is_waiting = false;
-    uint32_t tx_time = 0;
-    uint8_t waiting_id = 0;
+    bool timed_out = false;
+    uint8_t waiting_id = 0U;
 
-    bava_crit_key_t key = BAVA_CRITICAL_ENTER(bava_handle);
-    is_waiting = bava_handle->is_waiting_ack;
-    tx_time = bava_handle->tx_timestamp;
-    waiting_id = bava_handle->waiting_ack_id;
-    BAVA_CRITICAL_EXIT(bava_handle,key);
-
-    if (is_waiting && ((system_tick_ms - tx_time) >= BAVA_TX_TIMEOUT))
+    key = BAVA_CRITICAL_ENTER(bava_handle);
+    if (bava_handle->is_waiting_ack && ((system_tick_ms - bava_handle->tx_timestamp) >= BAVA_TX_TIMEOUT))
     {
-        bava_crit_key_t key = BAVA_CRITICAL_ENTER(bava_handle);
+        waiting_id = bava_handle->waiting_ack_id;
         bava_handle->is_waiting_ack = false;
-        BAVA_CRITICAL_EXIT(bava_handle,key);
+        timed_out = true;
+    }
+    BAVA_CRITICAL_EXIT(bava_handle, key);
 
-        if (bava_handle->error_callback != NULL)
-        {
-            bava_handle->error_callback(waiting_id, BAVA_STATUS_ERR_TIMEOUT);
-        }
+    if (timed_out && (bava_handle->error_callback != NULL))
+    {
+        bava_handle->error_callback(waiting_id, BAVA_STATUS_ERR_TIMEOUT);
     }
 }
 
@@ -311,47 +353,15 @@ bava_status_t bava_send_write(bava_handle_t* bava_handle, uint8_t id)
     }
 
     // Guard against transaction re-entrancy overwrite (BUG-H04)
-    if (bava_handle->is_waiting_ack)
+    bava_crit_key_t key = BAVA_CRITICAL_ENTER(bava_handle);
+    bool busy = bava_handle->is_waiting_ack;
+    BAVA_CRITICAL_EXIT(bava_handle, key);
+    if (busy)
     {
         return BAVA_STATUS_ERR_BUSY;
     }
 
-    for (uint8_t i = 0; i < bava_handle->var_count; i++)
-    {
-        if (bava_handle->variables[i].id == id)
-        {
-            uint8_t len = bava_handle->variables[i].size;
-            uint8_t type_flag = (uint8_t)(bava_handle->variables[i].permissions & BAVA_TYPE_MASK);
-
-            if (type_flag == BAVA_TYPE_U16 && len == 2U)
-            {
-                uint16_t temp_val;
-                bava_crit_key_t key = BAVA_CRITICAL_ENTER(bava_handle);
-                memcpy(&temp_val, bava_handle->variables[i].var_ptr, sizeof(temp_val));
-                temp_val = bava_htons(temp_val);
-                BAVA_CRITICAL_EXIT(bava_handle,key);
-                return bava_internal_send_packet(bava_handle, BAVA_WRITE, id, (const uint8_t*)&temp_val, len);
-            }
-            else if (type_flag == BAVA_TYPE_U32 && len == 4U)
-            {
-                uint32_t temp_val;
-                bava_crit_key_t key = BAVA_CRITICAL_ENTER(bava_handle);
-                memcpy(&temp_val, bava_handle->variables[i].var_ptr, sizeof(temp_val));
-                temp_val = bava_htonl(temp_val);
-                BAVA_CRITICAL_EXIT(bava_handle,key);
-                return bava_internal_send_packet(bava_handle, BAVA_WRITE, id, (const uint8_t*)&temp_val, len);
-            }
-            else
-            {
-                bava_crit_key_t key = BAVA_CRITICAL_ENTER(bava_handle);
-                const uint8_t* payload = (const uint8_t *)bava_handle->variables[i].var_ptr;
-                BAVA_CRITICAL_EXIT(bava_handle,key);
-                return bava_internal_send_packet(bava_handle, BAVA_WRITE, id, payload, len);
-            }
-        }
-    }
-
-    return BAVA_STATUS_ERR_NOT_FOUND;
+    return bava_internal_send_packet(bava_handle, BAVA_WRITE, id, NULL, 0U, true);
 }
 
 bava_status_t bava_send_read(bava_handle_t* bava_handle, uint8_t id)
@@ -360,14 +370,16 @@ bava_status_t bava_send_read(bava_handle_t* bava_handle, uint8_t id)
     {
         return BAVA_STATUS_ERR_NOT_FOUND;
     }
-
+    bava_crit_key_t key = BAVA_CRITICAL_ENTER(bava_handle);
     // Guard against transaction re-entrancy overwrite (BUG-H04)
     if (bava_handle->is_waiting_ack)
     {
+        BAVA_CRITICAL_EXIT(bava_handle, key);
         return BAVA_STATUS_ERR_BUSY;
     }
 
-    return bava_internal_send_packet(bava_handle, BAVA_READ, id, NULL, 0);
+    BAVA_CRITICAL_EXIT(bava_handle, key);
+    return bava_internal_send_packet(bava_handle, BAVA_READ, id, NULL, 0U, false);
 }
 
 bava_status_t bava_send_raw_write(bava_handle_t* bava_handle, uint8_t id, const uint8_t* pointer, uint8_t len)
@@ -378,23 +390,26 @@ bava_status_t bava_send_raw_write(bava_handle_t* bava_handle, uint8_t id, const 
     }
 
     // Guard against transaction re-entrancy overwrite (BUG-H04)
+    bava_crit_key_t key = BAVA_CRITICAL_ENTER(bava_handle);
     if (bava_handle->is_waiting_ack)
     {
+        BAVA_CRITICAL_EXIT(bava_handle, key);
         return BAVA_STATUS_ERR_BUSY;
     }
+    BAVA_CRITICAL_EXIT(bava_handle, key);
 
     if (len > BAVA_MAX_PAYLOAD)
     {
         return BAVA_STATUS_ERR_SIZE;
     }
 
-    return bava_internal_send_packet(bava_handle, BAVA_WRITE, id, pointer, len);
+    return bava_internal_send_packet(bava_handle, BAVA_WRITE, id, pointer, len, false);
 }
 
 void bava_cmd_write_ack(bava_handle_t* bava_handle, uint8_t id, bava_status_t status)
 {
     uint8_t status_byte = (uint8_t)status;
-    (void)bava_internal_send_packet(bava_handle, BAVA_WRITE_ACK, id, &status_byte, 1U);
+    (void)bava_internal_send_packet(bava_handle, BAVA_WRITE_ACK, id, &status_byte, 1U, false);
 }
 
 void bava_cmd_read_request(bava_handle_t* bava_handle, uint8_t id)
@@ -404,42 +419,5 @@ void bava_cmd_read_request(bava_handle_t* bava_handle, uint8_t id)
         return;
     }
 
-    for (uint8_t i = 0; i < bava_handle->var_count; i++)
-    {
-        if (bava_handle->variables[i].id == id)
-        {
-            uint8_t len = bava_handle->variables[i].size;
-            uint8_t type_flag = (uint8_t)(bava_handle->variables[i].permissions & BAVA_TYPE_MASK);
-
-            if (type_flag == BAVA_TYPE_U16 && len == 2U)
-            {
-                uint16_t temp_val;
-                bava_crit_key_t key = BAVA_CRITICAL_ENTER(bava_handle);
-                memcpy(&temp_val, bava_handle->variables[i].var_ptr, sizeof(temp_val));
-                temp_val = bava_htons(temp_val);
-                BAVA_CRITICAL_EXIT(bava_handle,key);
-                (void)bava_internal_send_packet(bava_handle, BAVA_READ_RESP, id, (const uint8_t*)&temp_val, len);
-            }
-            else if (type_flag == BAVA_TYPE_U32 && len == 4U)
-            {
-                uint32_t temp_val;
-                bava_crit_key_t key = BAVA_CRITICAL_ENTER(bava_handle);
-                memcpy(&temp_val, bava_handle->variables[i].var_ptr, sizeof(temp_val));
-                temp_val = bava_htonl(temp_val);
-                BAVA_CRITICAL_EXIT(bava_handle,key);
-                (void)bava_internal_send_packet(bava_handle, BAVA_READ_RESP, id, (const uint8_t*)&temp_val, len);
-            }
-            else
-            {
-                bava_crit_key_t key = BAVA_CRITICAL_ENTER(bava_handle);
-                const uint8_t* payload = (const uint8_t *)bava_handle->variables[i].var_ptr;
-                BAVA_CRITICAL_EXIT(bava_handle,key);
-                (void)bava_internal_send_packet(bava_handle, BAVA_READ_RESP, id, payload, len);
-            }
-            return;
-        }
-    }
-
-    // ID not found in dictionary (fixes BUG-H06): transmit empty READ_RESP (len = 0) so remote fails fast
-    (void)bava_internal_send_packet(bava_handle, BAVA_READ_RESP, id, NULL, 0U);
+    (void)bava_internal_send_packet(bava_handle, BAVA_READ_RESP, id, NULL, 0U, true);
 }
