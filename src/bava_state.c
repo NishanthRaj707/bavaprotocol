@@ -12,7 +12,6 @@ void bava_process_byte(bava_handle_t* bava_handle, uint8_t rx_byte)
         return;
     }
 
-    // 1. Frame Delimiter 0x00: Finalize packet if all fields received, then reset for next packet
     if (rx_byte == 0x00)
     {
         bool invoke_error_cb = false;
