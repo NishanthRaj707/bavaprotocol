@@ -34,6 +34,10 @@
 #define BAVA_MAX_VARIABLES 32  // Maximum number of variables in the BAVA system
 #endif
 
+#if (BAVA_MAX_VARIABLES < 1) || (BAVA_MAX_VARIABLES > 255)
+#error "BAVA_MAX_VARIABLES must be in range 1..255 (fits uint8_t var_count without wraparound)"
+#endif
+
 #ifndef BAVA_MAX_PAYLOAD
 #define BAVA_MAX_PAYLOAD 32 // Maximum payload size for the bava message
 #endif
@@ -260,7 +264,12 @@ static inline void bava_crit_exit_default(bava_handle_t *h, bava_crit_key_t key)
 #endif
 
 // PORTABLE ENDIANNESS HELPERS (Directive 6: No POSIX socket dependence)
-#if (defined(__BYTE_ORDER__) && (__BYTE_ORDER__ == __ORDER_BIG_ENDIAN__)) || \
+#if defined(BAVA_BIG_ENDIAN) && defined(BAVA_LITTLE_ENDIAN)
+#error "Define only one of BAVA_BIG_ENDIAN or BAVA_LITTLE_ENDIAN"
+#endif
+
+#if defined(BAVA_BIG_ENDIAN) || \
+    (defined(__BYTE_ORDER__) && defined(__ORDER_BIG_ENDIAN__) && (__BYTE_ORDER__ == __ORDER_BIG_ENDIAN__)) || \
     defined(__BIG_ENDIAN__) || defined(_BIG_ENDIAN)
 static inline uint16_t bava_htons(uint16_t val) {
     return val;
@@ -269,7 +278,9 @@ static inline uint16_t bava_htons(uint16_t val) {
 static inline uint32_t bava_htonl(uint32_t val) {
     return val;
 }
-#else
+#elif defined(BAVA_LITTLE_ENDIAN) || \
+      (defined(__BYTE_ORDER__) && defined(__ORDER_LITTLE_ENDIAN__) && (__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__)) || \
+      defined(__LITTLE_ENDIAN__) || defined(_LITTLE_ENDIAN)
 static inline uint16_t bava_htons(uint16_t val) {
     return (uint16_t)(((uint16_t)(val << 8U)) | ((uint16_t)(val >> 8U)));
 }
@@ -280,6 +291,8 @@ static inline uint32_t bava_htonl(uint32_t val) {
                       (((uint32_t)val >>  8U) & 0x0000FF00UL) |
                       (((uint32_t)val >> 24U) & 0x000000FFUL));
 }
+#else
+#error "Unable to detect target endianness; define BAVA_LITTLE_ENDIAN or BAVA_BIG_ENDIAN"
 #endif
 
 #define bava_ntohs(x) bava_htons(x)

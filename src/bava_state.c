@@ -69,10 +69,20 @@ void bava_process_byte(bava_handle_t* bava_handle, uint8_t rx_byte)
                 }
                 else if (bava_handle->rx_cmd == BAVA_WRITE_ACK || bava_handle->rx_cmd == BAVA_READ_RESP)
                 {
+                    bool matched = false;
                     bava_crit_key_t key = BAVA_CRITICAL_ENTER(bava_handle);
                     if (bava_handle->is_waiting_ack && bava_handle->waiting_ack_id == bava_handle->rx_id && (bava_handle->waiting_ack_cmd | 0x80U) == bava_handle->rx_cmd)
                     {
                         bava_handle->is_waiting_ack = false;
+                        matched = true;
+                    }
+
+                    if(!matched)
+                    {
+                        bava_handle->rx_state = BAVA_STATE_WAIT_OVERHEAD;
+                        bava_handle->is_cobs_distance_255 = false;
+                        BAVA_CRITICAL_EXIT(bava_handle, key);
+                        return;
                     }
 
                     if (bava_handle->rx_cmd == BAVA_WRITE_ACK)
@@ -189,6 +199,7 @@ void bava_process_byte(bava_handle_t* bava_handle, uint8_t rx_byte)
         case BAVA_STATE_READ_CMD:
              bava_handle->rx_cmd = byte;
              if (byte == BAVA_READ || byte == BAVA_WRITE || byte == BAVA_READ_RESP || byte == BAVA_WRITE_ACK) {
+                 bava_handle->current_crc = bava_crc_update(bava_handle->current_crc, byte);
                  bava_handle->rx_state = BAVA_STATE_READ_ID;
              } else {
                  // Fail-fast mismatch: instantly reject invalid commands
@@ -197,7 +208,6 @@ void bava_process_byte(bava_handle_t* bava_handle, uint8_t rx_byte)
                  bava_handle->rx_state = BAVA_STATE_WAIT_ZERO;
                  BAVA_CRITICAL_EXIT(bava_handle, key);
              }
-             bava_handle->current_crc = bava_crc_update(bava_handle->current_crc, byte);
              break;
 
         case BAVA_STATE_READ_ID:
