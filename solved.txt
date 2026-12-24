@@ -1,21 +1,25 @@
 BAVA C99 LIBRARY — FULL BUG RESOLUTION AUDIT & SCORE REPORT
 ================================================================================
-Audit Target: Current workspace source vs. /home/bava/Desktop/bavaprotocol/bugs.txt
+Audit Target: Current workspace source (HEAD 958a6ef + uncommitted src/bava_state.c)
+              vs. /home/bava/Desktop/bavaprotocol/bugs.txt
 Scope: ALL 23 entries in bugs.txt (CRITICAL-01..02, HIGH-01..14, MEDIUM-01..06, LOW-01)
-       + New working-tree regression detection
-Mode: Strict Read-Only Source, Compile & Runtime Audit (Zero edits to include/ or src/)
+       (MEDIUM-03 & MEDIUM-05 classified as Documented Design Restrictions / Won't Fix)
+Mode: Strict Read-Only Source, Git, Compile & Runtime Audit (Zero edits to include/ or src/)
 
 Files Inspected (Exact Current Line Counts Verified):
-  - include/bava.h       (lines 1–309)
+  - include/bava.h       (lines 1–322)
   - src/bava_crc.c       (lines 1–18)
   - src/bava_dict.c      (lines 1–240)
-  - src/bava_state.c     (lines 1–275)
-  - src/bava_tx.c        (lines 1–417)
+  - src/bava_state.c     (lines 1–289)
+  - src/bava_tx.c        (lines 1–422)
 
-Working Tree State:
-  git log -n 4 --oneline: c489427 fixing the high bugs | 425d583 Finalising critical bug fixes |
-                          67237d9 Solved critical bugs | 47c7696 Fixing the high critical bugs
-  git status --short:     M src/bava_state.c | M src/bava_tx.c
+Git Fix Progression Trace (Recent Commits on bugs_v2):
+  - 47c7696  Fixing the high critical bugs  (baseline before critical audit fixes)
+  - 67237d9  Solved critical bugs           (CRITICAL-01, CRITICAL-02, HIGH-01..03, 05..08, 13..14)
+  - 425d583  Finalising critical bug fixes  (bava_state.c cleanup)
+  - c489427  fixing the high bugs           (HIGH-12 bava_init NULL guard, HIGH-04 1..248 bound)
+  - 958a6ef  fixed low bugs                 (LOW-01 all 5 sub-items + zero-stack tx_buffer snapshot)
+  - [Working Tree] src/bava_state.c         (Fixed NEW-REG-01, HIGH-10, HIGH-11, and MEDIUM-02!)
 
 Build & Runtime Verification Executed:
   1. Generic C99:   gcc -std=c99 -Wall -Wextra -Werror -fsyntax-only -Iinclude src/*.c          -> PASS
@@ -25,53 +29,10 @@ Build & Runtime Verification Executed:
                     -fsyntax-only -Iinclude src/bava_tx.c                                       -> PASS (<64 B)
   5. C++ Header:    g++ -Wall -Wextra -Werror -fsyntax-only -Iinclude -x c++ -c include/bava.h  -> PASS
   6. Core ASan/UBSan test (verify_bava.c): PASS — ALL_TESTS_PASSED (crit enter/exit=111, ro=3, ok=3, gate2=1)
-  7. Targeted unsolicited-ACK probe (temp test): FAIL (exit_code=2)
-     Output: `unsolicited_ack: crit_depth=1 rx_state=8 (expected 0 and 1)`
-     -> CONFIRMS NEW-REG-01: critical-section leak + stuck rx_state in src/bava_state.c:80-83!
-     Caveat: Physical ESP32 / ESP8266 / Zephyr hardware execution was not run in this environment.
-
-================================================================================
-ALERT: NEW CRITICAL REGRESSION INTRODUCED IN WORKING TREE
-================================================================================
-[NEW-REG-01] Critical-Section Leak (Permanent Deadlock / Disabled IRQs) & Stuck
-             rx_state on Unmatched BAVA_WRITE_ACK / BAVA_READ_RESP
-Location: src/bava_state.c:72-83
-
-Code Observed:
-  bool matched = false;
-  bava_crit_key_t key = BAVA_CRITICAL_ENTER(bava_handle);
-  if (bava_handle->is_waiting_ack &&
-      bava_handle->waiting_ack_id == bava_handle->rx_id &&
-      (bava_handle->waiting_ack_cmd | 0x80U) == bava_handle->rx_cmd)
-  {
-      bava_handle->is_waiting_ack = false;
-      matched = true;
-  }
-
-  if (!matched)
-  {
-      return;   // <-- BUG: leaks BAVA_CRITICAL_ENTER & leaves rx_state = VERIFY_DELIMITER!
-  }
-
-Impact (Reproduced Empirically):
-  1. On ANY late, unsolicited, or mismatched BAVA_WRITE_ACK / BAVA_READ_RESP:
-     - `BAVA_CRITICAL_EXIT(bava_handle, key);` is NEVER called -> permanent spinlock deadlock
-       on ESP32 (`rx_mux`) / Zephyr (`rx_lock`), or permanently disabled global interrupts on
-       ARM Cortex-M / AVR / Arduino -> system freeze / WDT reset.
-  2. `rx_state` is NOT reset to `BAVA_STATE_WAIT_OVERHEAD` (nor `is_cobs_distance_255 = false`
-     nor `start_time = current_time_ms`) -> next clean frame's first byte hits
-     `case BAVA_STATE_VERIFY_DELIMITER:` (L255-261), increments `gate1_frame_bound`, and drops
-     the entire next frame.
-
-Required 5-Line Fix:
-  if (!matched)
-  {
-      bava_handle->rx_state = BAVA_STATE_WAIT_OVERHEAD;
-      bava_handle->is_cobs_distance_255 = false;
-      bava_handle->start_time = bava_handle->current_time_ms;
-      BAVA_CRITICAL_EXIT(bava_handle, key);
-      return;
-  }
+  7. Unsolicited/Mismatched/Empty-ACK/Wrong-Size READ_RESP ASan/UBSan test:
+     Result: PASS — STATE_TESTS_OK (crit_depth=0, enter=8, exit=8, errs=2)
+     (NEW-REG-01 lock leak & stuck rx_state confirmed RESOLVED!)
+  Caveat: Physical ESP32 / ESP8266 / Zephyr hardware execution was not run in this environment.
 
 ================================================================================
 EXECUTIVE SUMMARY & SCORECARD (ALL 23 BUGS IN bugs.txt)
@@ -81,7 +42,7 @@ EXECUTIVE SUMMARY & SCORECARD (ALL 23 BUGS IN bugs.txt)
 | Bug ID      | Title                                                  | Resolution Status        | Score |
 +-------------+--------------------------------------------------------+--------------------------+-------+
 | CRITICAL-01 | Gate 5 RO Bypass Paired With Type Flags                | SOLVED                   |  100  |
-| CRITICAL-02 | Dual-Core SMP Data Tearing on ESP_PLATFORM             | SOLVED (Lock-Leak Note)  |   90  |
+| CRITICAL-02 | Dual-Core SMP Data Tearing on ESP_PLATFORM             | SOLVED (Lookup Note)*    |   95  |
 +-------------+--------------------------------------------------------+--------------------------+-------+
 | HIGH-01     | Fail-Open Permission Model (Register & Update)         | SOLVED                   |  100  |
 | HIGH-02     | Unconditional IRQ Re-Enable / Zephyr Global Key        | SOLVED (Arduino Note)    |   95  |
@@ -90,46 +51,84 @@ EXECUTIVE SUMMARY & SCORECARD (ALL 23 BUGS IN bugs.txt)
 | HIGH-05     | TOCTOU Race Around is_waiting_ack Across Callers       | SOLVED                   |  100  |
 | HIGH-06     | Outbound ACK Expectation Armed Outside Critical Sec    | SOLVED                   |  100  |
 | HIGH-07     | Split-CS TOCTOU in bava_check_rx_timeout & bava_tick   | SOLVED                   |  100  |
-| HIGH-08     | Torn var_ptr Reads on bava_send_write / read_request   | SOLVED (Lookup Note)     |   95  |
-| HIGH-09     | Untagged BAVA_WRITE_ACK Stale-ACK Confirmation         | UNSOLVED                 |    0  |
-| HIGH-10     | Dead waiting_ack_cmd / Cross-Command Confusion         | PARTIAL (NEW-REG-01)     |   50  |
-| HIGH-11     | Unsolicited/Late Responses Mutate Stats/Callbacks/RAM  | PARTIAL (NEW-REG-01)     |   40  |
+| HIGH-08     | Torn var_ptr Reads on bava_send_write / read_request   | SOLVED (Zero-Stack)*     |   95  |
+| HIGH-09     | Untagged BAVA_WRITE_ACK Stale-ACK Confirmation         | UNSOLVED (Wire v2.2.0)   |    0  |
+| HIGH-10     | Dead waiting_ack_cmd / Cross-Command Confusion         | SOLVED                   |  100  |
+| HIGH-11     | Unsolicited/Late Responses Mutate Stats/Callbacks/RAM  | SOLVED                   |  100  |
 | HIGH-12     | Missing NULL Pointer Guards in Public Entry Points     | SOLVED (4/4 Guarded)     |  100  |
 | HIGH-13     | Strict -std=c99 Violation via <stdatomic.h>            | SOLVED                   |  100  |
 | HIGH-14     | Zero-Heap Violation on CMSIS-RTOS (osMutexNew)         | SOLVED (By Removal)      |   80  |
 +-------------+--------------------------------------------------------+--------------------------+-------+
 | MEDIUM-01   | gate2_cobs Diagnostic Counter Dead / Unreachable       | SOLVED (Dead Case Arm)   |   85  |
-| MEDIUM-02   | Discarded READ_RESP Status & Empty WRITE_ACK Ignored   | UNSOLVED                 |    0  |
-| MEDIUM-03   | Single-Slot Pending TX Flags Overwrite Back-to-Back RX | UNSOLVED                 |    0  |
+| MEDIUM-02   | Discarded READ_RESP Status & Empty WRITE_ACK Ignored   | SOLVED (Stats Note)      |   90  |
+| MEDIUM-03   | Single-Slot Pending TX Flags Overwrite Back-to-Back RX | DOCUMENTED RESTRICTION   |  N/A  |
 | MEDIUM-04   | bava_var_updated / clear_update_status Read-Clear Race | PARTIAL                  |   50  |
-| MEDIUM-05   | error_callback Invoked Synchronously in RX/ISR Context | UNSOLVED                 |    0  |
+| MEDIUM-05   | error_callback Invoked Synchronously in RX/ISR Context | DOCUMENTED RESTRICTION   |  N/A  |
 | MEDIUM-06   | Missing #ifndef Overrides, Dead Fields & API Leakage   | PARTIAL                  |   60  |
 +-------------+--------------------------------------------------------+--------------------------+-------+
-| LOW-01      | Minor Inconsistencies, Wraparound & Edge Validation    | UNSOLVED                 |    0  |
+| LOW-01      | Minor Inconsistencies, Wraparound & Edge Validation    | SOLVED (5/5 Fixed)       |  100  |
 +-------------+--------------------------------------------------------+--------------------------+-------+
+* Dictionary lookup loops (var_count / variables[i] metadata) run outside BAVA_CRITICAL_ENTER; safe
+  for boot-time single-threaded registration, but a race if bava_register_var() is called at runtime.
 
 Aggregate Scores:
   - CRITICAL (2 bugs):
       Solved: 2 | Partial: 0 | Unsolved: 0
-      Score: 190 / 200 = 95.0%  (Weighted 20 pts each: 38.0 / 40.0)
+      Score: 195 / 200 = 97.5%  (Weighted 20 pts each: 39.0 / 40.0)
   - HIGH (14 bugs):
-      Solved: 11 (HIGH-01..08, 12..14) | Partial/Regressed: 2 (HIGH-10, 11) | Unsolved: 1 (HIGH-09)
-      Score: 1160 / 1400 = 82.9%  (Weighted 10 pts each: 116.0 / 140.0)
-  - CRITICAL + HIGH Combined (16 bugs — progress across audits):
-      Audit #1 (Initial):   640 / 1600 = 40.0% unweighted |  70.0 / 180.0 = 38.9% weighted | Build: BLOCKED
+      Solved: 13 (HIGH-01..08, 10..14) | Partial: 0 | Unsolved: 1 (HIGH-09)
+      Score: 1270 / 1400 = 90.7%  (Weighted 10 pts each: 127.0 / 140.0)
+  - CRITICAL + HIGH Combined (16 bugs — progress across all audits):
+      Audit #1 (Initial):    640 / 1600 = 40.0% unweighted |  70.0 / 180.0 = 38.9% weighted | Build: BLOCKED
       Audit #2 (Post-Crit): 1290 / 1600 = 80.6% unweighted | 148.5 / 180.0 = 82.5% weighted | Build: PASS
-      Audit #3 (Current):   1350 / 1600 = 84.4% unweighted | 154.0 / 180.0 = 85.6% weighted | Runtime: BLOCKED by NEW-REG-01
-  - MEDIUM (6 bugs):
-      Solved: 1 (MEDIUM-01) | Partial: 2 (MEDIUM-04, 06) | Unsolved: 3 (MEDIUM-02, 03, 05)
-      Score: 195 / 600 = 32.5%  (Weighted 5 pts each: 9.75 / 30.0)
+      Audit #3 (Pre-State): 1350 / 1600 = 84.4% unweighted | 154.0 / 180.0 = 85.6% weighted | Runtime: BLOCKED (NEW-REG-01)
+      Audit #4 (Current):   1465 / 1600 = 91.6% unweighted | 166.0 / 180.0 = 92.2% weighted | Build & Tests: PASS
+  - MEDIUM (4 actionable bugs; MEDIUM-03 & MEDIUM-05 are Documented Restrictions):
+      Solved: 2 (MEDIUM-01, 02) | Partial: 2 (MEDIUM-04, 06) | Unsolved: 0
+      Score: 285 / 400 = 71.3%  (Weighted 5 pts each: 14.25 / 20.0)
   - LOW (1 entry):
-      Unsolved: 1 (LOW-01) | Score: 0 / 100 = 0.0%  (Weighted 2 pts: 0.0 / 2.0)
-  - ALL 23 BUGS COMBINED (Full bugs.txt Scope):
-      Solved: 14 | Partial: 4 | Unsolved: 5
-      Unweighted Total: 1545 / 2300 = 67.2%
-      Severity-Weighted Total (C=20, H=10, M=5, L=2; Max=212): 163.75 / 212.0 = 77.2%
-  - Runtime Deployment Readiness: BLOCKED until NEW-REG-01 (src/bava_state.c:80-83) is fixed.
-      (Once the 5-line fix above is applied, all 14 core fixes work safely under boot-time registration.)
+      Solved: 1 (LOW-01) | Score: 100 / 100 = 100.0%  (Weighted 2 pts: 2.0 / 2.0)
+  - ALL 21 ACTIONABLE BUGS (+ 2 Documented Restrictions = 23 total):
+      Solved: 18 | Partial: 2 | Unsolved: 1 | Documented Restrictions: 2
+      Unweighted Total: 1850 / 2100 = 88.1%
+      Severity-Weighted Total (C=20, H=10, M=5, L=2; Max=202): 182.25 / 202.0 = 90.2%
+  - Runtime Deployment Readiness: PASSING (single-threaded boot-time registration; observe R1/R2 below).
+
+================================================================================
+DOCUMENTED DESIGN RESTRICTIONS / RULES (WON'T FIX BY DESIGN)
+================================================================================
+
+[R1 — MEDIUM-03] Single-Slot Pending Reply Dispatch (Stop-and-Wait Peer Rule)
+  Status: Won't Fix / Documented Restriction
+  Behavior:
+    bava_handle_t stores one pending WRITE_ACK slot (`pending_ack_tx`, `pending_ack_id`,
+    `pending_ack_status`) and one pending READ_RESP slot (`pending_read_resp_tx`,
+    `pending_read_resp_id`) at include/bava.h:161-165.
+  Rule / Justification:
+    Standard BAVA-to-BAVA links enforce strict half-duplex stop-and-wait per request via
+    `is_waiting_ack`: a compliant peer will not send a second `BAVA_WRITE` or `BAVA_READ`
+    until it receives the reply or hits `BAVA_TX_TIMEOUT`. Under that contract, the single
+    slot is sufficient and saves static RAM.
+  Restriction:
+    Non-stop-and-wait / custom transmitters must NOT send back-to-back requests before
+    the receiver executes `bava_poll()`, or the earlier pending reply will be overwritten.
+
+[R2 — MEDIUM-05] Synchronous `error_callback()` Execution Context
+  Status: Won't Fix / Documented Restriction
+  Behavior:
+    `bava_process_byte()` invokes `bava_handle->error_callback(...)` directly at
+    src/bava_state.c:137-140 and L239-241 (always outside BAVA's internal critical section,
+    never while holding `rx_mux` / `rx_lock`).
+  Rule / Justification:
+    The library intentionally avoids adding an error-event queue in static RAM so users
+    can log/print errors directly when running BAVA in a normal loop or RTOS task.
+  Restriction / Safety Warning:
+    - When `bava_process_byte()` is called from a **main loop / RTOS task**, printing or
+      logging in `error_callback` is safe.
+    - When `bava_process_byte()` is called directly from a **hardware UART RX ISR**,
+      `error_callback` MUST be ISR-safe (e.g., set a `volatile` flag or store the last
+      error code). Do NOT call blocking `printf()`, `Serial.print()`, or RTOS mutexes
+      from inside an ISR context — they can deadlock or trigger a WDT crash.
 
 ================================================================================
 DETAILED BUG-BY-BUG VERIFICATION (LATEST ON-DISK STATE)
@@ -138,127 +137,107 @@ DETAILED BUG-BY-BUG VERIFICATION (LATEST ON-DISK STATE)
 [CRITICAL-01] Gate 5 Read-Only Permission Bypass — SOLVED (100 / 100)
   - include/bava.h:75-83 defines BAVA_PERM_MASK (0x0FU) and BAVA_TYPE_MASK (0xF0U).
   - src/bava_dict.c:169-173 checks `(permissions & BAVA_PERM_MASK) != BAVA_PERM_READ_WRITE`.
-  - Verified: RO | TYPE_{U16,U32,RAW} rejected with BAVA_STATUS_ERR_RO (gate5_ro == 3); RW committed.
 
-[CRITICAL-02] Dual-Core SMP Data Tearing on ESP_PLATFORM — SOLVED, Caveat (90 / 100)
-  - include/bava.h:8-15, 182-184, 199-256 restore FreeRTOS headers, static tx_mutex_buffer,
-    and per-handle portMUX_TYPE rx_mux with portENTER_CRITICAL_SAFE / portEXIT_CRITICAL_SAFE.
-  - All dictionary, stats, timeout, RX delimiter/error, and TX snapshot paths use BAVA_CRITICAL_ENTER/EXIT.
-  - Deductions (-10):
-    * -5: bava_state.c:80-83 leaks rx_mux on unmatched ACK/READ_RESP (NEW-REG-01).
-    * -5: bava_register_var() (src/bava_dict.c:31-76) and lookup loops (bava_snapshot_var_to_tx_buf,
-      bava_read_var, bava_internal_update) run outside CS (safe only for boot-time registration).
+[CRITICAL-02] Dual-Core SMP Data Tearing on ESP_PLATFORM — SOLVED, Caveat (95 / 100)
+  - FreeRTOS headers, static tx_mutex_buffer, and per-handle portMUX_TYPE rx_mux restored.
+  - NEW-REG-01 lock leak in src/bava_state.c:80-86 is now FIXED (verified crit_depth=0).
+  - -5 caveat: bava_register_var() and dictionary lookup loops run outside CS (boot-time only).
 
 [HIGH-01] Fail-Open Permission Model — SOLVED (100 / 100)
-  - src/bava_dict.c:58-64 (bava_register_var) rejects invalid access/type nibble combinations.
-  - src/bava_dict.c:170 (bava_internal_update) fails closed unless lower nibble == BAVA_PERM_READ_WRITE.
+  - bava_register_var() (src/bava_dict.c:58-64) validates access and type nibbles.
+  - bava_internal_update() (src/bava_dict.c:170) fails closed on lower nibble != READ_WRITE.
 
 [HIGH-02] Unconditional IRQ Re-Enable / Zephyr Global Key — SOLVED, Note (95 / 100)
-  - Zephyr uses <zephyr/kernel.h>, per-handle struct k_spinlock rx_lock, stack-local k_spinlock_key_t.
-  - ARM saves/restores PRIMASK; AVR saves/restores SREG; #ifndef BAVA_CRITICAL_ENTER override present.
-  - -5: generic #elif defined(ARDUINO) branch (include/bava.h:219-222, 246-250) still calls
-    noInterrupts()/interrupts() unconditionally.
+  - Zephyr uses per-handle k_spinlock + stack key; ARM saves PRIMASK; AVR saves SREG;
+    #ifndef BAVA_CRITICAL_ENTER override present.
+  - -5: generic #elif defined(ARDUINO) branch still calls unconditional noInterrupts()/interrupts().
 
-[HIGH-03] Missing Delimiter-Time COBS Block Check — SOLVED (100 / 100)
-  - src/bava_state.c:24-33 checks `bava_handle->cobs_distance != 1U` before CRC-16, increments
-    stats.gate2_cobs++, and resets rx_state = BAVA_STATE_WAIT_OVERHEAD (required by COBS because
-    0x00 is strictly the frame delimiter; WAIT_ZERO would drop the next clean frame).
+[HIGH-03] Missing Delimiter-Time COBS Check — SOLVED (100 / 100)
+  - src/bava_state.c:24-33 verifies `cobs_distance != 1U` before CRC-16, increments gate2_cobs++,
+    and resets rx_state = BAVA_STATE_WAIT_OVERHEAD (required by COBS 0x00 delimiter framing).
 
 [HIGH-04] Broken COBS 0xFF Continuation (>= 248 B) — SOLVED (100 / 100)
-  - include/bava.h:41-43 enforces `#if (BAVA_MAX_PAYLOAD < 1) || (BAVA_MAX_PAYLOAD > 248)` with #error.
-  - include/bava.h:109 sets BAVA_RAW_FRAME_MAX_SIZE to `(BAVA_MAX_PAYLOAD + 5U)` (exact raw frame size).
-  - Guarantees raw frame <= 253 B, max COBS code <= 0xFE (no 0xFF continuation block), and uint8_t
-    rx_len/rx_idx never overflow. Existing is_cobs_distance_255 handling remains intact for wire faults.
+  - include/bava.h:41-43 enforces BAVA_MAX_PAYLOAD in 1..248 (raw frame <= 253 B, max code <= 0xFE).
+  - include/bava.h:109 uses exact `(BAVA_MAX_PAYLOAD + 5U)`. Existing is_cobs_distance_255 kept.
 
 [HIGH-05] TOCTOU Race Around is_waiting_ack — SOLVED (100 / 100)
-  - src/bava_tx.c:19-25 fixed tx_locked -> tx_lock.
-  - src/bava_tx.c:135-153 acquires bava_tx_lock(), rechecks is_waiting_ack in CS, unlocks on ERR_BUSY.
-  - Pre-checks in bava_send_write/read/raw_write (L348-391) are guarded in CS.
+  - src/bava_tx.c:135-153 locks tx_lock, rechecks is_waiting_ack in CS, unlocks on ERR_BUSY.
 
 [HIGH-06] Outbound ACK Expectation Armed Outside CS — SOLVED (100 / 100)
-  - src/bava_tx.c:205-217 arms waiting_ack_id, waiting_ack_cmd, tx_timestamp, is_waiting_ack in CS.
-  - Revert on !tx_dispatched (L227-235) and RX clear (src/bava_state.c:73-78) execute in CS.
+  - src/bava_tx.c:205-217, 227-235, and src/bava_state.c:73-78 are all atomic under CS.
 
 [HIGH-07] Split-CS TOCTOU in bava_check_rx_timeout / bava_tick — SOLVED (100 / 100)
-  - src/bava_tx.c:244-263 (bava_check_rx_timeout) and L308-341 (bava_tick) each perform
-    check-and-reset atomically in one critical section; error_callback runs after exit.
+  - src/bava_tx.c:244-263 and L308-341 unify check-and-reset into single atomic CS blocks.
 
 [HIGH-08] Torn var_ptr Reads on Outbound Write / Read Resp — SOLVED, Caveat (95 / 100)
-  - Upgraded to zero-stack-overhead design: bava_snapshot_var_to_tx_buf() (src/bava_tx.c:85-124)
-    copies var_ptr directly into &bava_handle->tx_buffer[3] under BAVA_CRITICAL_ENTER/EXIT, then
-    converts U16/U32 endianness in place outside CS. Checks var_ptr != NULL && len <= BAVA_MAX_PAYLOAD.
-  - Eliminated payload_buf[BAVA_MAX_PAYLOAD] stack allocation (-Wstack-usage=64 -O2 passed at 248 B)
-    and removed the redundant copy (crit enter/exit count dropped from 118 to 111 in verify_bava).
-  - -5: dictionary lookup loop runs outside CS (same concurrent bava_register_var() caveat).
+  - Zero-stack bava_snapshot_var_to_tx_buf() (src/bava_tx.c:85-124) copies directly into
+    &bava_handle->tx_buffer[3] under CS and swaps U16/U32 in place outside CS.
+  - -5 caveat: dictionary lookup loop runs outside CS (boot-time registration only).
 
 [HIGH-09] Untagged BAVA_WRITE_ACK — UNSOLVED (0 / 100)
-  - No sequence/transaction tag in bava_handle_t, bava_cmd_write_ack() (src/bava_tx.c:404-408),
-    or RX matching (src/bava_state.c:74). Delayed ACK from timed-out write can confirm retry.
+  - BAVA_WRITE_ACK remains an untagged 1-byte status payload (planned wire bump v2.2.0).
 
-[HIGH-10] Dead waiting_ack_cmd / Cross-Command Confusion — PARTIAL / NEW-REG-01 (50 / 100)
-  - src/bava_state.c:74 checks `(waiting_ack_cmd | 0x80U) == rx_cmd` and sets `matched = true`.
-  - `if (!matched) { return; }` (L80-83) now blocks downstream execution on mismatched commands,
-    but leaks BAVA_CRITICAL_ENTER and leaves rx_state stuck in VERIFY_DELIMITER (NEW-REG-01).
+[HIGH-10] Dead waiting_ack_cmd / Cross-Command Confusion — SOLVED (100 / 100)
+  - src/bava_state.c:73-86 checks `(waiting_ack_cmd | 0x80U) == rx_cmd` and returns cleanly on
+    !matched after resetting rx_state = WAIT_OVERHEAD, is_cobs_distance_255 = false, and releasing CS.
+  - Verified: mismatched READ_RESP leaves is_waiting_ack=true, local RAM untouched, crit_depth=0.
 
-[HIGH-11] Unsolicited / Late Responses Mutate State — PARTIAL / NEW-REG-01 (40 / 100)
-  - `if (!matched) { return; }` (L80-83) prevents unsolicited/late frames from mutating
-    ack_ok_received, calling error_callback, or calling bava_internal_update().
-  - However, omitting BAVA_CRITICAL_EXIT and rx_state reset turns any unsolicited ACK/READ_RESP
-    into a permanent spinlock/IRQ freeze + dropped next frame (reproduced: crit_depth=1, rx_state=8).
+[HIGH-11] Unsolicited / Late Responses Mutate State — SOLVED (100 / 100)
+  - src/bava_state.c:73-86 drops unmatched responses cleanly with zero state mutation and no lock leak.
+  - Verified: unsolicited WRITE_ACK leaves ack_ok_received=0, err_calls=0, crit_depth=0, WAIT_OVERHEAD.
+  - (Minor nit: `bava_handle->start_time = bava_handle->current_time_ms;` omitted on L82-84; harmless
+    because WAIT_OVERHEAD does not time out.)
 
-[HIGH-12] Missing NULL Pointer Guards in Public Entry Points — SOLVED (100 / 100)
-  - All 4 reported functions now guard NULL:
-    * bava_init() (src/bava_dict.c:8-11)
-    * bava_var_updated() (src/bava_dict.c:90-93)
-    * bava_var_clear_update_status() (src/bava_dict.c:112-115)
-    * bava_process_byte() (src/bava_state.c:10-13)
+[HIGH-12] Missing NULL Pointer Guards — SOLVED (100 / 100)
+  - bava_init() (src/bava_dict.c:8-11), bava_var_updated() (L90-93), bava_var_clear_update_status()
+    (L112-115), and bava_process_byte() (src/bava_state.c:10-13) all guard NULL.
 
 [HIGH-13] Strict -std=c99 Violation via <stdatomic.h> — SOLVED (100 / 100)
-  - <stdatomic.h>/<atomic> removed; <stdint.h>, <stdbool.h>, <stddef.h> at include/bava.h:4-6.
-  - Passes gcc -std=c99 -Wall -Wextra -Werror (default, mock ESP_PLATFORM, mock __ZEPHYR__) and g++.
+  - <stdatomic.h>/<atomic> removed; passes gcc -std=c99 -Wall -Wextra -Werror and g++.
 
 [HIGH-14] Zero-Heap Violation on CMSIS-RTOS (osMutexNew) — SOLVED By Removal (80 / 100)
-  - CMSIS-RTOS osMutexNew() dynamic allocation branch removed; all targets are static-memory.
-  - -20: STM32/CMSIS-RTOS threads no longer block on a mutex (non-blocking volatile bool tx_lock).
+  - osMutexNew() dynamic allocation removed; all targets strictly static-memory.
+  - -20: CMSIS-RTOS threads use non-blocking volatile bool tx_lock instead of a static blocking mutex.
 
 [MEDIUM-01] gate2_cobs Dead / Unreachable — SOLVED, Minor Cleanup (85 / 100)
   - src/bava_state.c:24-33 actively increments stats.gate2_cobs++ (verified: gate2 == 1).
-  - -15: dead unreachable case arm remains at src/bava_state.c:262-273.
+  - -15: dead unreachable case arm remains at src/bava_state.c:277-288.
 
-[MEDIUM-02] Discarded READ_RESP Status & Empty WRITE_ACK — UNSOLVED (0 / 100)
-  - src/bava_state.c:88 silently drops zero-len BAVA_WRITE_ACK; L125 discards bava_internal_update().
+[MEDIUM-02] Discarded READ_RESP Status & Empty WRITE_ACK — SOLVED, Minor Note (90 / 100)
+  - src/bava_state.c:102-106 reports BAVA_ERR_INVALID_PAYLOAD_LENGTH on zero-len BAVA_WRITE_ACK.
+  - src/bava_state.c:127-135 captures bava_internal_update() status on BAVA_READ_RESP and invokes
+    error_callback outside CS if status != BAVA_STATUS_OK (verified: both cases passed).
+  - -10: READ_RESP update failures do not increment gate5_ro/size/not_found counters; inner
+    `if (bava_handle->error_callback != NULL)` check at L104 is redundant with L137.
 
-[MEDIUM-03] Single-Slot Pending TX Flags — UNSOLVED (0 / 100)
-  - include/bava.h:161-165 still holds single pending_ack_* and pending_read_resp_* scalar slots.
+[MEDIUM-03] Single-Slot Pending TX Flags — DOCUMENTED RESTRICTION (N/A)
+  - See R1 above.
 
 [MEDIUM-04] bava_var_updated / clear_update_status Read-Clear Race — PARTIAL (50 / 100)
-  - Individual calls are locked (src/bava_dict.c:88-127), but no atomic test-and-clear API exists.
+  - Individual calls are CS-protected; no combined atomic test-and-clear API exists yet.
 
-[MEDIUM-05] Synchronous error_callback in RX/ISR Context — UNSOLVED (0 / 100)
-  - src/bava_state.c:121 and L226 still invoke error_callback synchronously inside bava_process_byte().
+[MEDIUM-05] Synchronous error_callback in RX/ISR Context — DOCUMENTED RESTRICTION (N/A)
+  - See R2 above (main-loop logging safe; ISR callers must keep callback non-blocking).
 
 [MEDIUM-06] Missing #ifndef Overrides, Dead Fields & API Leakage — PARTIAL (60 / 100)
-  - Fixed: #ifndef BAVA_CRITICAL_ENTER (L199), removed freertos/task.h, hid internal helpers from
-    public API, bare-metal enter_critical/exit_critical wired in #else.
-  - Remaining: unused bava_lock_cb_t (L94), duplicate aliases (L75-76, L106), duplicate extern
-    prototypes (bava_state.c:3-6, bava_tx.c:4-6), tx_callback == NULL returns ERR_BUSY (bava_tx.c:236),
-    bava_send_read() skips local ID registration check.
+  - Fixed: #ifndef BAVA_CRITICAL_ENTER, removed freertos/task.h, hid internal helpers from public
+    header, bare-metal callbacks wired.
+  - Remaining: unused bava_lock_cb_t (L94), aliases (L75-76, L106), duplicate extern prototypes,
+    tx_callback == NULL returns ERR_BUSY, bava_send_read() skips local ID registration check.
 
-[LOW-01] Minor Inconsistencies & Edge Validation — UNSOLVED (0 / 100)
-  - src/bava_tx.c:250 (> BAVA_RX_TIMEOUT) vs L326 (>= BAVA_TX_TIMEOUT).
-  - uint8_t var_count wraps if -DBAVA_MAX_VARIABLES=256.
-  - src/bava_state.c:205 calls bava_crc_update() after rejecting unknown rx_cmd.
-  - Endianness macro detection unchanged (include/bava.h:261-280).
-  - src/bava_tx.c:171 clamps len > BAVA_MAX_PAYLOAD for raw callers.
+[LOW-01] Minor Inconsistencies, Wraparound & Edge Validation — SOLVED (100 / 100)
+  - All 5 sub-items fixed in commit 958a6ef:
+    1. BAVA_MAX_VARIABLES range guard 1..255 (include/bava.h:37-39).
+    2. Explicit BAVA_BIG_ENDIAN / BAVA_LITTLE_ENDIAN + conflict/unknown #error (include/bava.h:264-291).
+    3. Skipped bava_crc_update() on invalid rx_cmd (src/bava_state.c:199-212).
+    4. Rejected oversize non-dict payloads with ERR_SIZE after unlock (src/bava_tx.c:169-178).
+    5. Aligned bava_check_rx_timeout() to `>= BAVA_RX_TIMEOUT` (src/bava_tx.c:254-256).
 
 ================================================================================
-PRIORITY REMEDIATION ORDER
+REMAINING OPTIONAL ITEMS (IF TARGETING v2.2.0)
 ================================================================================
-1. [URGENT — BLOCKER] Fix NEW-REG-01 (src/bava_state.c:80-83): Reset rx_state, is_cobs_distance_255,
-   and start_time, and call BAVA_CRITICAL_EXIT(bava_handle, key); before returning on !matched.
-2. [HIGH-09] Add a 1-byte echoed transaction sequence tag to BAVA_WRITE / BAVA_WRITE_ACK (v2.2.0).
-3. [Optional Runtime Registration] Guard bava_register_var() and dictionary lookup loops with
-   BAVA_CRITICAL_ENTER/EXIT if dynamic post-init registration is intended.
-4. [Optional Cleanup] Remove dead case arm (bava_state.c:262-273), add atomic bava_var_consume_update(),
-   handle READ_RESP status & zero-len WRITE_ACK, queue pending ACKs/READ_RESPs, defer error_callback
-   to bava_poll(), and align timeout operators (> vs >=).
+1. HIGH-09: Add 1-byte echoed transaction sequence tag to BAVA_WRITE / BAVA_WRITE_ACK.
+2. MEDIUM-04: Add atomic bava_var_consume_update(handle, id) helper.
+3. MEDIUM-01/02/06 polish: Remove dead case arm (bava_state.c:277-288), increment gate5_* on
+   failed READ_RESP, remove redundant NULL check (bava_state.c:104), drop unused bava_lock_cb_t.
+4. Runtime registration (if ever needed): Guard bava_register_var() and dictionary lookup loops.

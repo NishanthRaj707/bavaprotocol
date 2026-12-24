@@ -42,8 +42,14 @@
 #define BAVA_MAX_PAYLOAD 32 // Maximum payload size for the bava message
 #endif
 
-#if (BAVA_MAX_PAYLOAD < 1) || (BAVA_MAX_PAYLOAD > 248)
-#error "BAVA_MAX_PAYLOAD must be in range 1..248 (keeps raw frame <= 253 B, single COBS block without 0xFF continuation)"
+#if (BAVA_MAX_PAYLOAD < 1) || (BAVA_MAX_PAYLOAD > 255)
+#error "BAVA_MAX_PAYLOAD must be in range 1..255"
+#endif
+
+#if (BAVA_MAX_PAYLOAD < 255)
+#define BAVA_EXCEEDS_MAX_PAYLOAD(len) ((len) > BAVA_MAX_PAYLOAD)
+#else
+#define BAVA_EXCEEDS_MAX_PAYLOAD(len) (false)
 #endif
 
 #ifndef BAVA_RX_TIMEOUT
@@ -52,6 +58,10 @@
 
 #ifndef BAVA_TX_TIMEOUT
 #define BAVA_TX_TIMEOUT 100 // Timeout for waiting for an acknowledgment (in ms)
+#endif
+
+#ifndef BAVA_TX_LOCK_TIMEOUT_MS
+#define BAVA_TX_LOCK_TIMEOUT_MS 50U // Bounded wait timeout for RTOS TX mutex acquisition (in ms)
 #endif
 
 // BAVA COMMANDS
@@ -72,6 +82,7 @@ typedef enum
     BAVA_STATUS_ERR_SIZE                   = 0x02,
     BAVA_STATUS_ERR_NOT_FOUND              = 0x03,
     BAVA_STATUS_ERR_BUSY                   = 0x04,
+    BAVA_STATUS_ERR_NO_CALLBACK            = 0x05,
     BAVA_STATUS_ERR_TIMEOUT                = 0x11,
     BAVA_STATUS_ERR_INVALID_PAYLOAD_LENGTH = 0x12
 } bava_status_t;
@@ -95,7 +106,6 @@ typedef void (*bava_error_cb_t)(uint8_t id, bava_status_t error);
 
 // BAVA TX CALLBACK user registers function to transmit framed bytes over any transport (UART, SPI, Wi-Fi, BLE, etc.)
 typedef void (*bava_tx_cb_t)(const uint8_t* data, uint16_t size);
-typedef void (*bava_lock_cb_t)(void);
 
 // BAVA VARIABLE STORAGE STRUCTURE
 typedef struct 
@@ -106,8 +116,6 @@ typedef struct
     uint8_t permissions;
     volatile bool updated;
 } bava_dict_entry_t;
-
-typedef bava_dict_entry_t bava_var_t;
 
 // BAVA MESSAGE STRUCTURE
 #define BAVA_RAW_FRAME_MAX_SIZE   (BAVA_MAX_PAYLOAD + 5U)
@@ -204,9 +212,16 @@ typedef struct
 static inline bava_crit_key_t bava_crit_enter_default(bava_handle_t *h)
 {
     #if defined(ESP_PLATFORM)
+        if (h == NULL) {
+            return 0U;
+        }
         portENTER_CRITICAL_SAFE(&h->rx_mux);
         return 0U;
     #elif defined(__ZEPHYR__)
+        if (h == NULL) {
+            bava_crit_key_t empty_key = {0};
+            return empty_key;
+        }
         return k_spin_lock(&h->rx_lock);
     #elif defined(__ARM_ARCH_6M__) || defined(__ARM_ARCH_7M__) || \
         defined(__ARM_ARCH_7EM__) || defined(__ARM_ARCH_8M_BASE__) || \
@@ -236,9 +251,13 @@ static inline void bava_crit_exit_default(bava_handle_t *h, bava_crit_key_t key)
 {
     #if defined(ESP_PLATFORM)
         (void)key;
-        portEXIT_CRITICAL_SAFE(&h->rx_mux);
+        if (h != NULL) {
+            portEXIT_CRITICAL_SAFE(&h->rx_mux);
+        }
     #elif defined(__ZEPHYR__)
-        k_spin_unlock(&h->rx_lock, key);
+        if (h != NULL) {
+            k_spin_unlock(&h->rx_lock, key);
+        }
     #elif defined(__ARM_ARCH_6M__) || defined(__ARM_ARCH_7M__) || \
         defined(__ARM_ARCH_7EM__) || defined(__ARM_ARCH_8M_BASE__) || \
         defined(__ARM_ARCH_8M_MAIN__)
@@ -261,6 +280,8 @@ static inline void bava_crit_exit_default(bava_handle_t *h, bava_crit_key_t key)
 
 #define BAVA_CRITICAL_ENTER(h)      bava_crit_enter_default((h))
 #define BAVA_CRITICAL_EXIT(h, key)  bava_crit_exit_default((h), (key))
+#elif !defined(BAVA_CRITICAL_EXIT)
+#error "BAVA_CRITICAL_EXIT must be defined when overriding BAVA_CRITICAL_ENTER"
 #endif
 
 // PORTABLE ENDIANNESS HELPERS (Directive 6: No POSIX socket dependence)

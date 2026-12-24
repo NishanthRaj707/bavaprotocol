@@ -7,12 +7,21 @@ void bava_cmd_read_request(bava_handle_t* bava_handle, uint8_t id);
 
 static inline bool bava_tx_lock(bava_handle_t *bava_handle)
 {
+    if (bava_handle == NULL)
+    {
+        return false;
+    }
+
 #ifdef ESP_PLATFORM
-    BaseType_t ret = xSemaphoreTake(bava_handle->tx_mutex, portMAX_DELAY);
+    if (bava_handle->tx_mutex == NULL)
+    {
+        return false;
+    }
+    BaseType_t ret = xSemaphoreTake(bava_handle->tx_mutex, pdMS_TO_TICKS(BAVA_TX_LOCK_TIMEOUT_MS));
     return (ret == pdTRUE);
 
 #elif defined(__ZEPHYR__)
-    int ret = k_mutex_lock(&bava_handle->tx_mutex, K_FOREVER);
+    int ret = k_mutex_lock(&bava_handle->tx_mutex, K_MSEC(BAVA_TX_LOCK_TIMEOUT_MS));
     return (ret == 0);
 
 #else
@@ -30,8 +39,16 @@ static inline bool bava_tx_lock(bava_handle_t *bava_handle)
 
 static inline void bava_tx_unlock(bava_handle_t *bava_handle)
 {
+    if (bava_handle == NULL)
+    {
+        return;
+    }
+
 #ifdef ESP_PLATFORM
-    xSemaphoreGive(bava_handle->tx_mutex);
+    if (bava_handle->tx_mutex != NULL)
+    {
+        xSemaphoreGive(bava_handle->tx_mutex);
+    }
 #elif defined(__ZEPHYR__)
     k_mutex_unlock(&bava_handle->tx_mutex);
 #else
@@ -90,7 +107,7 @@ static bool bava_snapshot_var_to_tx_buf(bava_handle_t* bava_handle, uint8_t id, 
         {
             uint8_t len = bava_handle->variables[i].size;
             const void* var_ptr = bava_handle->variables[i].var_ptr;
-            if (var_ptr == NULL || len > BAVA_MAX_PAYLOAD)
+            if (var_ptr == NULL || BAVA_EXCEEDS_MAX_PAYLOAD(len))
             {
                 return false;
             }
@@ -128,6 +145,11 @@ static bava_status_t bava_internal_send_packet(bava_handle_t *bava_handle, uint8
     if (bava_handle == NULL)
     {
         return BAVA_STATUS_ERR_NOT_FOUND;
+    }
+
+    if (bava_handle->tx_callback == NULL)
+    {
+        return BAVA_STATUS_ERR_NO_CALLBACK;
     }
 
     bool expects_ack = ((cmd == BAVA_WRITE) || (cmd == BAVA_READ));
@@ -168,7 +190,7 @@ static bava_status_t bava_internal_send_packet(bava_handle_t *bava_handle, uint8
     }
     else
     {
-        if (payload != NULL && len > BAVA_MAX_PAYLOAD)
+        if (payload != NULL && BAVA_EXCEEDS_MAX_PAYLOAD(len))
         {
             bava_tx_unlock(bava_handle);
             return BAVA_STATUS_ERR_SIZE;
@@ -223,25 +245,7 @@ static bava_status_t bava_internal_send_packet(bava_handle_t *bava_handle, uint8
     }
 
     // Hardware Transmission Callback execution while safely locked
-    bool tx_dispatched = false;
-    if (bava_handle->tx_callback != NULL)
-    {
-        bava_handle->tx_callback(bava_handle->cobs_buffer, (uint16_t)cobs_len);
-        tx_dispatched = true;
-    }
-
-    if (!tx_dispatched)
-    {
-        // If transmission cannot be dispatched, cleanly revert is_waiting_ack
-        if (expects_ack)
-        {
-            bava_crit_key_t key = BAVA_CRITICAL_ENTER(bava_handle);
-            bava_handle->is_waiting_ack = false;
-            BAVA_CRITICAL_EXIT(bava_handle,key);
-        }
-        bava_tx_unlock(bava_handle);
-        return BAVA_STATUS_ERR_BUSY;
-    }
+    bava_handle->tx_callback(bava_handle->cobs_buffer, (uint16_t)cobs_len);
 
     // 2. Release Centralized Hardware TX Lock AFTER transmission finishes
     bava_tx_unlock(bava_handle);
@@ -379,6 +383,21 @@ bava_status_t bava_send_read(bava_handle_t* bava_handle, uint8_t id)
     }
 
     BAVA_CRITICAL_EXIT(bava_handle, key);
+
+    bool found = false;
+    for (uint8_t i = 0U; i < bava_handle->var_count; i++)
+    {
+        if (bava_handle->variables[i].id == id)
+        {
+            found = true;
+            break;
+        }
+    }
+    if (!found)
+    {
+        return BAVA_STATUS_ERR_NOT_FOUND;
+    }
+
     return bava_internal_send_packet(bava_handle, BAVA_READ, id, NULL, 0U, false);
 }
 
@@ -398,7 +417,7 @@ bava_status_t bava_send_raw_write(bava_handle_t* bava_handle, uint8_t id, const 
     }
     BAVA_CRITICAL_EXIT(bava_handle, key);
 
-    if (len > BAVA_MAX_PAYLOAD)
+    if (BAVA_EXCEEDS_MAX_PAYLOAD(len))
     {
         return BAVA_STATUS_ERR_SIZE;
     }

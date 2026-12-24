@@ -36,23 +36,9 @@ bool bava_register_var(bava_handle_t* bava_handle, uint8_t id, void* variable_po
         return false;
     }
 
-    if (variable_size == 0U || variable_size > BAVA_MAX_PAYLOAD)
+    if (variable_size == 0U || BAVA_EXCEEDS_MAX_PAYLOAD(variable_size))
     {
         return false;
-    }
-
-    if (bava_handle->var_count >= BAVA_MAX_VARIABLES)
-    {
-        return false;
-    }
-
-    // Reject duplicate ID
-    for (uint8_t i = 0; i < bava_handle->var_count; i++)
-    {
-        if (bava_handle->variables[i].id == id)
-        {
-            return false;
-        }
     }
 
     uint8_t access_perm = (uint8_t)(permissions & BAVA_PERM_MASK);
@@ -63,16 +49,38 @@ bool bava_register_var(bava_handle_t* bava_handle, uint8_t id, void* variable_po
         return false;
     }
 
-    uint8_t index = bava_handle->var_count;
-    bava_handle->variables[index].id = id;
-    bava_handle->variables[index].var_ptr = variable_pointer;
-    bava_handle->variables[index].size = variable_size;
-    bava_handle->variables[index].permissions = permissions;
-    bava_handle->variables[index].updated = false;
+    bool registered = false;
+    bava_crit_key_t key = BAVA_CRITICAL_ENTER(bava_handle);
 
-    bava_handle->var_count++;
+    if (bava_handle->var_count < BAVA_MAX_VARIABLES)
+    {
+        bool duplicate = false;
+        for (uint8_t i = 0; i < bava_handle->var_count; i++)
+        {
+            if (bava_handle->variables[i].id == id)
+            {
+                duplicate = true;
+                break;
+            }
+        }
 
-    return true;
+        if (!duplicate)
+        {
+            uint8_t index = bava_handle->var_count;
+            bava_handle->variables[index].id = id;
+            bava_handle->variables[index].var_ptr = variable_pointer;
+            bava_handle->variables[index].size = variable_size;
+            bava_handle->variables[index].permissions = permissions;
+            bava_handle->variables[index].updated = false;
+
+            bava_handle->var_count++;
+            registered = true;
+        }
+    }
+
+    BAVA_CRITICAL_EXIT(bava_handle, key);
+
+    return registered;
 }
 
 // User-facing API to set the error/status callback
