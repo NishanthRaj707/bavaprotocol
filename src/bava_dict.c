@@ -5,6 +5,11 @@
 // Initialization function
 void bava_init(bava_handle_t* bava_handle, bava_tx_cb_t bava_tx_callback)
 {
+    if (bava_handle == NULL)
+    {
+        return;
+    }
+
     memset(bava_handle, 0, sizeof(bava_handle_t));
     bava_handle->tx_callback = bava_tx_callback;
     bava_handle->rx_state = BAVA_STATE_WAIT_OVERHEAD;

@@ -38,6 +38,10 @@
 #define BAVA_MAX_PAYLOAD 32 // Maximum payload size for the bava message
 #endif
 
+#if (BAVA_MAX_PAYLOAD < 1) || (BAVA_MAX_PAYLOAD > 248)
+#error "BAVA_MAX_PAYLOAD must be in range 1..248 (keeps raw frame <= 253 B, single COBS block without 0xFF continuation)"
+#endif
+
 #ifndef BAVA_RX_TIMEOUT
 #define BAVA_RX_TIMEOUT 100 // Timeout for receiving data (in ms)
 #endif
@@ -102,7 +106,7 @@ typedef struct
 typedef bava_dict_entry_t bava_var_t;
 
 // BAVA MESSAGE STRUCTURE
-#define BAVA_RAW_FRAME_MAX_SIZE   (BAVA_MAX_PAYLOAD + 7U)
+#define BAVA_RAW_FRAME_MAX_SIZE   (BAVA_MAX_PAYLOAD + 5U)
 #define BAVA_COBS_FRAME_MAX_SIZE  (BAVA_RAW_FRAME_MAX_SIZE + (BAVA_RAW_FRAME_MAX_SIZE / 254U) + 2U)
 
 typedef enum

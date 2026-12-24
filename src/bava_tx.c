@@ -279,7 +279,6 @@ void bava_tick(bava_handle_t* bava_handle, uint32_t system_tick_ms)
     }
 }
 
-/* Atomically snapshot registered variable bytes under critical section before endianness conversion */
 static bool bava_snapshot_var_payload(bava_handle_t* bava_handle, uint8_t id, uint8_t* out_buf, uint8_t* out_len)
 {
     for (uint8_t i = 0U; i < bava_handle->var_count; i++)

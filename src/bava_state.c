@@ -146,7 +146,6 @@ void bava_process_byte(bava_handle_t* bava_handle, uint8_t rx_byte)
         return;
     }
 
-    // 2. Handle COBS Initial Overhead Byte
     if (bava_handle->rx_state == BAVA_STATE_WAIT_OVERHEAD)
     {
         bava_handle->cobs_distance = rx_byte;
@@ -159,13 +158,11 @@ void bava_process_byte(bava_handle_t* bava_handle, uint8_t rx_byte)
         return;
     }
 
-    // If waiting for resynchronization delimiter, discard all incoming non-zero bytes
     if (bava_handle->rx_state == BAVA_STATE_WAIT_ZERO)
     {
         return;
     }
 
-    // 4. Real-time COBS on-the-fly substitution
     bava_handle->cobs_distance--;
     uint8_t byte;
 
@@ -214,7 +211,6 @@ void bava_process_byte(bava_handle_t* bava_handle, uint8_t rx_byte)
              bava_handle->rx_idx = 0;
              bava_handle->current_crc = bava_crc_update(bava_handle->current_crc, byte);
 
-             // Properly transition to PAYLOAD state (or CRC if length is 0) with bounds safety
              if (bava_handle->rx_len > BAVA_MAX_PAYLOAD) {
                 bava_crit_key_t key = BAVA_CRITICAL_ENTER(bava_handle);
                 bava_handle->stats.gate3_header++;
@@ -262,7 +258,6 @@ void bava_process_byte(bava_handle_t* bava_handle, uint8_t rx_byte)
         case BAVA_STATE_WAIT_OVERHEAD:
         default:
         {
-             // Any non-zero byte while waiting for delimiter triggers framing error
              bava_crit_key_t key = BAVA_CRITICAL_ENTER(bava_handle);
              bava_handle->stats.gate2_cobs++;
              bava_handle->rx_state = BAVA_STATE_WAIT_ZERO;
