@@ -4,7 +4,7 @@
  *
  * Architecture & Positioning:
  *  - Positioning: PowerBroker2's SerialTransfer (v4.0.0: START 0x7E | ID | LEN | PAYLOAD | CRC-8)
- *    unmodified, evaluated under strict experimental parity with BAVA v2.0 (bava2_3.txt).
+ *    unmodified, evaluated under strict experimental parity with BAVA v2.2.0 (bava_test_outputlog.txt).
  *  - Transport: Hardware UART @ 921,600 baud (ESP32 GPIO 16 RX / GPIO 17 TX <->
  *    ESP8266 UART0 swapped D7/GPIO 13 RX / D8/GPIO 15 TX).
  *  - Monitoring: Single unified USB Serial @ 115,200 baud on ESP32 (pure integer-formatted CSV;
@@ -18,7 +18,7 @@
  *    Mode 8 inserts ~25% spurious 0x81/START_BYTE delimiters.
  *  - Rule R24 equal-reply 1-byte status ACK (PKT_ID_ACK, 5B wire) synthesized on ESP8266.
  *  - 20-ACK startup warm-up gate, O(n log n) iterative heapsort, deferred anomaly traps,
- *    per-mode breakdown, and 4,000-frame RQ2 semantic suite matching bava2_3.txt.
+ *    per-mode breakdown, and 4,000-frame RQ2 semantic suite matching BAVA v2.2.0 (bava_test_outputlog.txt).
  */
 
 #include <Arduino.h>
@@ -59,7 +59,7 @@
 #define PKT_ID_REQ_STATS        0x0D
 
 // ---------------------------------------------------------------------------
-// Data Payloads (Identical to BAVA v2.0 Parity Spec)
+// Data Payloads (Identical to BAVA v2.2.0 Parity Spec)
 // ---------------------------------------------------------------------------
 struct __attribute__((packed)) TestPayload {
     uint32_t seq_num;

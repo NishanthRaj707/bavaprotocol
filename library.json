@@ -1,6 +1,6 @@
 {
   "name": "BAVA",
-  "version": "2.0.0",
+  "version": "2.2.0",
   "description": "Static-memory C99 frame and write validation layer for UART links. Enforces COBS framing, CRC-16 integrity, and size/permission-checked dictionary commits before updating application memory.",
   "keywords": [
     "uart",
@@ -14,14 +14,14 @@
   "authors": [
     {
       "name": "J. Nishanth Raj (BAVA)",
-      "url": "https://github.com/Nishanth707"
+      "url": "https://github.com/NishanthRaj707"
     }
   ],
   "repository": {
     "type": "git",
-    "url": "https://github.com/Nishanth707/bava.git"
+    "url": "https://github.com/NishanthRaj707/bavaprotocol.git"
   },
-  "homepage": "https://github.com/Nishanth707/bava",
+  "homepage": "https://github.com/NishanthRaj707/bavaprotocol",
   "license": "GPL-3.0-only",
   "frameworks": "*",
   "platforms": "*"

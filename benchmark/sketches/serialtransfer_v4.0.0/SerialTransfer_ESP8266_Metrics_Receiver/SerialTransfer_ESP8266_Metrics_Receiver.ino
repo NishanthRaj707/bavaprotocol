@@ -48,7 +48,7 @@
 #define PIN_RX_LATENCY_GPIO 5            // GPIO 5 (D1): boot-safe one-way RX latency probe
 
 // ---------------------------------------------------------------------------
-// Data Payloads (Identical to BAVA v2.0 Parity Spec)
+// Data Payloads (Identical to BAVA v2.2.0 Parity Spec)
 // ---------------------------------------------------------------------------
 struct __attribute__((packed)) TestPayload {
     uint32_t seq_num;

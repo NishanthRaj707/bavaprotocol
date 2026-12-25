@@ -11,7 +11,7 @@ This document records observed anomalies, raw-capture artifacts, cross-library s
 
 ## DEV-03 Cross-Library Mode Asymmetry Reference
 
-| Fault Mode | BAVA v2.1.0 (`COBS + 0x00 + CRC-16`) | Plain COBS + CRC-16 (`COBS + 0x00 + CRC-16`) | SerialTransfer v4.0.0 (`0x7E + LEN + CRC-8`) |
+| Fault Mode | BAVA v2.2.0 (`COBS + 0x00 + CRC-16`) | Plain COBS + CRC-16 (`COBS + 0x00 + CRC-16`) | SerialTransfer v4.0.0 (`0x7E + LEN + CRC-8`) |
 | :--- | :--- | :--- | :--- |
 | **Mode 1** (`byte[0] ^= 0xFF`) | Corrupts first COBS overhead byte (`133/133` rejected, `0` collateral) | Corrupts first COBS overhead byte (`133/133` rejected, `0` collateral) | Corrupts `0x7E` start byte (`133/133` rejected, `7` collateral) |
 | **Mode 3** (premature truncation) | Ends early at `0x00` (`134/134` rejected, `0` collateral) | Ends early at `0x00` (`134/134` rejected, `0` collateral) | Length count overruns into frame `k+1` (`134/134` rejected, `134` collateral) |

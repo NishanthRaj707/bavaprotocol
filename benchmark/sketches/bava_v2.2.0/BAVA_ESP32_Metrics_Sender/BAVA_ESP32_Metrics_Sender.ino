@@ -1,9 +1,9 @@
 /**
  * @file BAVA_ESP32_Metrics_Sender.ino
- * @brief Benchmark Master for BAVA v2.0 Validation Layer (ESP32 DevKit V1 -> ESP8266 Slave)
+ * @brief Benchmark Master for BAVA v2.2.0 Validation Layer (ESP32 DevKit V1 -> ESP8266 Slave)
  *
  * Architecture & Positioning:
- *  - Positioning: BAVA v2.0 is a static-memory C99 validation layer and fail-closed
+ *  - Positioning: BAVA v2.2.0 is a static-memory C99 validation layer and fail-closed
  *    commit gate that validates wire framing (COBS + CRC-16) and dictionary writes before
  *    committing application data.
  *  - Transport: Hardware UART @ 921,600 baud (ESP32 GPIO 16 RX / GPIO 17 TX <->
@@ -23,6 +23,8 @@
 #include <Arduino.h>
 #include "bava.h"
 
+extern "C" uint16_t bava_crc_update(uint16_t crc, uint8_t data);
+
 // ---------------------------------------------------------------------------
 // Hardware & Pin Configuration
 // ---------------------------------------------------------------------------
@@ -35,6 +37,13 @@
 #define BAUD_MONITOR            115200
 #define BAUD_DATALINK           921600
 #define WAIT_GUARD_MS           45UL
+
+#if (BAVA_TX_TIMEOUT >= WAIT_GUARD_MS)
+#error "BAVA_TX_TIMEOUT must be strictly less than WAIT_GUARD_MS (expected -DBAVA_TX_TIMEOUT=25 via build_opt.h)"
+#endif
+#if (BAVA_TX_TIMEOUT >= BAVA_RX_TIMEOUT)
+#error "BAVA_TX_TIMEOUT must remain decoupled below BAVA_RX_TIMEOUT to avoid Mode 5 timer race"
+#endif
 #define WINDOW_SIZE             1000
 #define BENCHMARK_TOTAL_FRAMES  100000UL
 #define FAULT_EVERY_N_FRAMES    75UL
@@ -574,6 +583,18 @@ static void send_oversize_cobs_frame(uint8_t declared_len) {
 }
 
 /**
+ * @brief Drains queued datalink RX bytes and refreshes bava_tick() / bava_poll()
+ *        so tx_timestamp stays aligned with millis() after blocking prints or delays.
+ */
+static inline void sync_bava_tick() {
+    while (UART_DATALINK.available()) {
+        bava_process_byte(&bava, (uint8_t)UART_DATALINK.read());
+    }
+    bava_tick(&bava, millis());
+    bava_poll(&bava);
+}
+
+/**
  * @brief Executes the 4,000-frame RQ2 semantic fault campaign (1,000 frames per mode)
  *        across diverse unregistered IDs, wrong lengths, 4 read-only slots, and oversize headers.
  */
@@ -603,6 +624,7 @@ static void run_rq2_semantic_campaign() {
         uint8_t send_len = (uint8_t)(1U + (i % BAVA_MAX_PAYLOAD));
 
         populate_payload(tx_payload, i + 1);
+        sync_bava_tick();
         fault_mode = 0;
         ack_err_flag = false;
         last_err_code = BAVA_STATUS_OK;
@@ -633,6 +655,7 @@ static void run_rq2_semantic_campaign() {
     for (uint32_t i = 0; i < RQ2_CASES_PER_MODE; i++) {
         uint8_t wrong_len = (uint8_t)(i % 32U);
         populate_payload(tx_payload, i + 1);
+        sync_bava_tick();
         fault_mode = 0;
         ack_err_flag = false;
         last_err_code = BAVA_STATUS_OK;
@@ -662,6 +685,7 @@ static void run_rq2_semantic_campaign() {
     // Sub-test 3: 1,000 frames rotating across 4 BAVA_PERM_READ_ONLY slots (1B, 4B, 8B, 16B)
     for (uint32_t i = 0; i < RQ2_CASES_PER_MODE; i++) {
         uint8_t slot = (uint8_t)(i % 4U);
+        sync_bava_tick();
         fault_mode = 0;
         ack_err_flag = false;
         last_err_code = BAVA_STATUS_OK;
@@ -708,6 +732,7 @@ static void run_rq2_semantic_campaign() {
     }
 
     populate_payload(tx_payload, SEQ_END_OF_RUN);
+    sync_bava_tick();
     fault_mode = 0;
     ack_err_flag = false;
     last_err_code = BAVA_STATUS_OK;
@@ -763,7 +788,7 @@ void setup() {
     UART_MONITOR.begin(BAUD_MONITOR);
     while (!UART_MONITOR && millis() < 2000);
     UART_MONITOR.println("\n==========================================================================================================");
-    UART_MONITOR.println(" BAVA v2.0 Validation Layer - Unified Benchmark Master (ESP32 -> ESP8266)");
+    UART_MONITOR.println(" BAVA v2.2.0 Validation Layer - Unified Benchmark Master (ESP32 -> ESP8266)");
     UART_MONITOR.println("==========================================================================================================");
     UART_MONITOR.println("[INIT] 1/4 Monitor UART initialized at 115,200 baud (single unified log).");
 
@@ -1058,7 +1083,7 @@ void loop() {
         bool seq_received   = fetch_remote_var(VAR_ID_SEQ_STATS, &rx_seq_stats, sizeof(rx_seq_stats));
 
         UART_MONITOR.println("==========================================================================================================");
-        UART_MONITOR.println(" BAVA v2.0 - ESP8266 Receiver Final Validation & Metrics Report");
+        UART_MONITOR.println(" BAVA v2.2.0 - ESP8266 Receiver Final Validation & Metrics Report");
         UART_MONITOR.println("==========================================================================================================");
 
         if (anomaly_count > 0 || state_trap_count > 0) {

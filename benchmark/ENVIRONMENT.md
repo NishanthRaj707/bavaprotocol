@@ -26,7 +26,7 @@
 
 ## Compared Protocol Baselines
 
-1. **BAVA v2.1.0 (`sketches/bava_v2.1.0/`):** Static-memory C99 validation layer (`sizeof(bava_handle_t) = 684 B`), `COBS + 0x00`, `CRC-16-CCITT`, fixed 32-byte payload cap, registered ID/length table, and fail-closed `READ_ONLY` commit gate (`47 B` round-trip wire: `39 B` TX + `8 B` ACK).
+1. **BAVA v2.2.0 (`sketches/bava_v2.2.0/`):** Static-memory C99 validation layer (`sizeof(bava_handle_t) = 688 B`), `COBS + 0x00`, `CRC-16-CCITT`, fixed 32-byte payload cap, registered ID/length table, and fail-closed `READ_ONLY` commit gate (`47 B` round-trip wire: `39 B` TX + `8 B` ACK). Uses `build_opt.h` (`-DBAVA_TX_TIMEOUT=25`) on ESP32 sender.
 2. **Plain COBS + CRC-16-CCITT (`sketches/cobs_crc16/`):** Standalone static-memory framing-only baseline (`sizeof(cobs_crc16_handle_t) = 240 B`), `COBS + 0x00`, `CRC-16-CCITT`, `64 B` framing ceiling, zero ID/size/permission registry (`45 B` round-trip wire: `38 B` TX + `7 B` ACK).
 3. **SerialTransfer v4.0.0 (`sketches/serialtransfer_v4.0.0/`):** Unmodified PowerBroker2 `SerialTransfer` library (`v4.0.0`, `sizeof(SerialTransfer) = 560 B`), length-prefixed framing (`0x7E | ID | LEN | PAYLOAD | CRC-8`), `FaultInjectingStream` wrapper (`41 B` round-trip wire: `36 B` TX + `5 B` ACK).
 

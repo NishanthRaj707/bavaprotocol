@@ -28,7 +28,7 @@
 
 ## Key Links & Resources
 - Repository: https://github.com/NishanthRaj707/bavaprotocol
-- Detailed Performance Profiling: https://github.com/NishanthRaj707/bavaprotocol/blob/main/performance.md
-- Comprehensive Benchmark Report: https://github.com/NishanthRaj707/bavaprotocol/blob/main/report.md
+- Detailed Performance Profiling: https://github.com/NishanthRaj707/bavaprotocol/benchmark/README.md
+- Comprehensive Benchmark Report: https://github.com/NishanthRaj707/bavaprotocol/README.md
 - Espressif Component Registry: https://components.espressif.com/components/nishanthraj707/bava
 - Arduino Library Reference: https://www.arduino.cc/reference/en/libraries/bava-protocol/
