@@ -5,7 +5,7 @@
  * Architecture & Positioning:
  *  - Positioning: Standalone static-memory Plain COBS + CRC-16-CCITT framing-only baseline
  *    (zero heap allocation, no variable dictionary, no Gate 5 semantic validation) for direct
- *    ablation against BAVA v2.0 (bava2_3.txt) and SerialTransfer v4.0.0.
+ *    ablation against BAVA v2.2.0 (bava_test_outputlog.txt) and SerialTransfer v4.0.0.
  *  - Transport: Hardware UART @ 921,600 baud (ESP32 GPIO 16 RX / GPIO 17 TX <->
  *    ESP8266 UART0 swapped D7/GPIO 13 RX / D8/GPIO 15 TX).
  *  - Monitoring: Single unified USB Serial @ 115,200 baud (pure integer-formatted CSV;
@@ -64,7 +64,7 @@
 #define COBS_WIRE_BUF_SIZE      (COBS_TX_BUF_SIZE + 8U)
 
 // ---------------------------------------------------------------------------
-// Data Payloads (Identical to BAVA v2.0 Parity Spec)
+// Data Payloads (Identical to BAVA v2.2.0 Parity Spec)
 // ---------------------------------------------------------------------------
 struct __attribute__((packed)) TestPayload {
     uint32_t seq_num;

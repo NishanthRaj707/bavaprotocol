@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Single-source-of-truth verifier and table generator for BAVA v2.1.0 benchmark logs.
+"""Single-source-of-truth verifier and table generator for BAVA v2.2.0 benchmark logs.
 
 Reads the three canonical serial capture logs from benchmark/logs/ strictly by RUN_ID,
 validates all 100 CSV windows and frame-conservation invariants, computes exact RTT
@@ -40,10 +40,10 @@ class ProtocolSpec:
 CANONICAL_SPECS: List[ProtocolSpec] = [
     ProtocolSpec(
         key="bava",
-        display_name="BAVA v2.1.0",
-        latex_name=r"\textbf{BAVA v2.1.0}",
+        display_name="BAVA v2.2.0",
+        latex_name=r"\textbf{BAVA v2.2.0}",
         log_filename="bava_test_outputlog.txt",
-        run_id="0xD674D27B",
+        run_id="0x6C227CD7",
         wire_bytes=47,  # 39 B TX + 8 B native BAVA_WRITE_ACK
         expect_zero_unexplained=True,
     ),

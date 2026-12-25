@@ -1,6 +1,6 @@
 /**
  * @file BAVA_ESP8266_Metrics_Receiver.ino
- * @brief Benchmark Slave for BAVA v2.0 Validation Layer (ESP8266 @ 80 MHz)
+ * @brief Benchmark Slave for BAVA v2.2.0 Validation Layer (ESP8266 @ 80 MHz)
  *
  * Architecture & Positioning:
  *  - Positioning: Static-memory C99 validation layer and fail-closed commit gate.

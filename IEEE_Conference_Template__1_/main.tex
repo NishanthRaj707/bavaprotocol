@@ -30,14 +30,13 @@
 \title{Validate Before You Commit: A Corruption-Rejecting Frame and Write Validation Layer for UART Links}
 
 \author{\IEEEauthorblockN{J. Nishanth Raj}
-\IEEEauthorblockA{\textit{Department of Instrumentation and Control Engineering} \\
-\textit{PSG College of Technology} \\
+\IEEEauthorblockA{\textit{Author} \\
 jpnishanthraj@gmail.com}}
 
 \maketitle
 
 \begin{abstract}
-Point-to-point microcontroller UART links frequently accept corrupted payloads, mismatched structure sizes, or unauthorized memory writes because common framing helpers check delimiters or short checksums without validating target variable semantics before updating application state. BAVA is a small, static-memory C99 library that validates every frame on a UART link, and every write it carries, before anything is committed to application memory. Rather than inventing new wire primitives, the reference implementation integrates Consistent Overhead Byte Stuffing (COBS), CRC-16/CCITT-FALSE, and an in-memory ID-to-pointer dictionary into a five-gate fail-closed commit gate with interrupt-protected variable updates and deferred acknowledgments. Across a 100,000-frame hardware fault-injection run between an ESP32 sender and an STM32F103 receiver at 921,600 baud (with four syntactic wire-fault modes injected every 75th frame), the receiver committed 98,669 frames, rejected 1,331 corrupted or truncated frames (997 at CRC-16 and 334 at framing/COBS), recorded 0 silent corruptions under an independent CRC-32 check (95 percent upper bound 30 ppm), incurred 0 unexplained sender losses, maintained a 0 byte dynamic heap delta inside a 644 byte static handle, and achieved a 788 microseconds average round-trip time. The C99 source code and reproducible test harnesses are available under GPL-3.0-only.
+Point-to-point microcontroller UART links can accept corrupted payloads, mismatched structure sizes, or unauthorized memory writes when framing helpers verify delimiters or short checksums without checking target variable semantics prior to updating application memory. BAVA~v2.2.0 is a static-memory ANSI C99 library (zero heap allocation, 688-byte handle on ESP32) that validates both incoming frames and the dictionary writes they carry before committing data to application RAM. Integrating Consistent Overhead Byte Stuffing (COBS), CRC-16/CCITT-FALSE, and an ID-to-pointer permission dictionary into a five-gate commit check, BAVA~v2.2.0 enforces masked read-only permissions, critical-section variable commits, zero-heap locking, and bounded acknowledgment timeouts. Across 100,000 hardware frames between an ESP32 sender (240~MHz) and an ESP8266 receiver (80~MHz) at 921,600~baud with 1,333 faults across 10 wire modes, BAVA~v2.2.0 committed all 98,534 unmasked clean frames with 0 silent corruptions (95\% upper bound: 2,250~ppm over 1,333 faulted frames), 133 expected Mode~5 delimiter-loss merges, and 0 unexplained clean losses (30~ppm unmasked bound), while rejecting 4,000 of 4,000 semantic faults (\texttt{OK\_ACK = 0}, 750~ppm bound) at a median RTT of 801~\textmu{}s (vs.\ 709~\textmu{}s for Plain COBS+CRC-16 and 641~\textmu{}s for SerialTransfer~v4.0.0). Source code and captured logs are released under GPL-3.0-only.
 \end{abstract}
 
 \begin{IEEEkeywords}
@@ -46,36 +45,36 @@ UART, embedded systems, validation layer, COBS framing, CRC-16, object dictionar
 
 \section{Introduction}
 
-Low-cost microcontrollers routinely exchange telemetry, setpoints, and state variables over asynchronous point-to-point Universal Asynchronous Receiver-Transmitter (UART) links. Because UART hardware delivers an unstructured byte stream without built-in message boundaries or memory-protection semantics, noise, clock drift, partial boot fragments, or mismatched firmware revisions between communicating nodes cause silent state corruption. Three concrete failure cases arise in practice on bare or lightly framed serial links:
+Microcontrollers frequently exchange telemetry, control setpoints, and state variables over asynchronous point-to-point Universal Asynchronous Receiver-Transmitter (UART) links. Because UART hardware exposes an unframed byte stream without message boundaries or memory-protection checks, channel noise, clock drift, partial boot fragments, or mismatched firmware definitions can corrupt live state. Three concrete failure cases occur on bare or lightly framed serial links:
 \begin{enumerate}
-    \item \emph{Wrong value written to live state:} A transient bit burst or undetected byte mutation inside a payload overwrites a control setpoint or sensor reading with arbitrary data.
-    \item \emph{Wrong payload size committed:} A framing glitch, truncated packet, or sender/receiver struct mismatch triggers an out-of-bounds copy or a partial multi-byte write (data tearing) against an application variable.
-    \item \emph{Write to a read-only variable:} A malfunctioning peer or misrouted command attempts to overwrite calibration constants, status registers, or local-only telemetry that should reject remote writes.
+    \item \emph{Corrupted value written to live state:} Transient bit bursts or byte mutations inside a payload overwrite a setpoint or sensor variable with arbitrary bytes.
+    \item \emph{Mismatched payload size committed:} A framing glitch, truncated frame, or sender/receiver structure mismatch causes an out-of-bounds write or partial multi-byte update (data tearing) against an application variable.
+    \item \emph{Unauthorized write to read-only memory:} A malfunctioning peer or misrouted command overwrites calibration constants, version tags, or read-only status fields.
 \end{enumerate}
 
-Existing embedded framing libraries handle link delimiters and packet integrity checks, but they generally leave semantic checks---verifying that a variable identifier exists, matches the exact expected byte length, holds write permission, and commits atomically---to ad-hoc application handlers. When application code parses directly into raw pointers or forgets length and permission guards on one handler branch, corrupted or unauthorized writes reach live memory before errors are noticed.
+Conventional serial libraries address framing and packet checksums, but generally leave semantic enforcement---verifying that an identifier exists, matches the exact expected byte length, holds write permission, and commits atomically---to user callback handlers. When application handlers parse into raw pointers or omit length or permission checks on a branch, invalid writes reach application memory before software detects the fault.
 
-BAVA is a small, static-memory C99 library that validates every frame on a UART link, and every write it carries, before anything is committed to application memory. We emphasize clearly that Consistent Overhead Byte Stuffing (COBS), CRC-16/CCITT-FALSE, and ID-to-pointer variable dictionaries are established primitives. Rather than proposing a new wire format, BAVA integrates those established primitives into a five-gate, fail-closed commit architecture backed by explicit operational invariants, ISR-safe concurrency bounds, and empirical wire-level fault-injection evidence. Specifically, this paper makes four contributions:
+BAVA~v2.2.0 is a static-memory ANSI C99 library that validates every incoming frame and write operation before modifying registered memory. Consistent Overhead Byte Stuffing (COBS), CRC-16/CCITT-FALSE, and ID-to-pointer variable dictionaries are established primitives; rather than proposing a custom cryptographic or framing primitive, BAVA integrates them into a deterministic five-gate commit architecture (referring to bounded memory and fixed per-byte execution steps, rather than hard real-time RTT) backed by explicit invariants, zero-heap concurrency primitives, and reproducible fault-injection measurements. This paper presents four contributions:
 \begin{itemize}
-    \item A five-layer, five-gate fail-closed architecture separating wire framing and CRC integrity from dictionary ID, length, and permission checks prior to memory commitment.
-    \item Commit-before-acknowledgment transaction semantics with delimiter resynchronization, yielding bounded loss of at most one frame on in-frame byte errors and at most two frames on delimiter hits.
-    \item A portable, zero-heap C99 reference implementation targeting ESP-IDF, Arduino, and Zephyr RTOS with a 644-byte static instance handle on ESP32 and network byte order conversion for scalar integer types.
-    \item A reproducible hardware fault-injection harness and an experience report documenting four measurement observer effects discovered and resolved during embedded UART benchmarking.
+    \item A five-layer, five-gate fail-closed pipeline separating wire framing and CRC-16 checking from dictionary ID, exact length, and masked permission verification prior to memory commits.
+    \item A hardened ANSI C99 implementation (\texttt{v2.2.0}) with zero-heap per-target locking, critical-section TOCTOU fixes, \texttt{0xFF} COBS continuation support up to 255-byte payloads, and matched response verification.
+    \item A head-to-head hardware ablation at 921,600~baud (ESP32 $\rightarrow$ ESP8266) comparing BAVA~v2.2.0 against Plain COBS+CRC-16 and SerialTransfer~v4.0.0 across 100,000 syntactic frames (10 wire-fault modes) and 4,000 semantic fault frames (\textbf{RQ2}), plus a direct \texttt{v2.1.0} vs.\ \texttt{v2.2.0} cost-hardening comparison.
+    \item An experience report detailing five measurement observer pitfalls resolved during zero-allocation UART benchmarking.
 \end{itemize}
 
-\textbf{Scope and Non-Goals.} BAVA v2.0 targets point-to-point full-duplex UART byte streams connecting two cooperating microcontroller nodes. Within its default static configuration, the dictionary supports at most 32 registered variables (\texttt{BAVA\_MAX\_VARIABLES}), each up to 32 payload bytes (\texttt{BAVA\_MAX\_PAYLOAD}), under single-outstanding-transaction lock semantics (\texttt{is\_waiting\_ack}). BAVA explicitly does not provide multi-node bus addressing, collision arbitration, automatic retransmissions, or cryptographic confidentiality and authentication against active malicious adversaries.
+\textbf{Scope and Non-Goals.} BAVA~v2.2.0 targets point-to-point full-duplex UART links between two cooperating microcontroller nodes. Under default macros, it supports up to 32 registered variables (\texttt{BAVA\_MAX\_VARIABLES}, range \texttt{1..255}) and up to 32 payload bytes (\texttt{BAVA\_MAX\_PAYLOAD}, range \texttt{1..255}), with single-outstanding-transaction pacing (\texttt{is\_waiting\_ack}). BAVA does not provide multi-node bus addressing, collision arbitration, automatic retransmissions, or cryptographic authentication against active adversaries.
 
 \section{Related Work}
 
-Serial communication stacks on microcontrollers span minimal framing conventions, packet-oriented microcontroller libraries, aerospace/robotics transports, fieldbuses, and serialization codecs. Table~\ref{tab:related_work} summarizes representative alternatives across seven structural attributes relevant to safe variable writes. Where public documentation does not specify a mechanism, the entry is marked ``Not stated in docs.''
+Microcontroller serial protocols span minimal byte-stuffing layers, packet framing helpers, robotics transports, and fieldbuses. Table~\ref{tab:related_work} contrasts representative systems across seven structural dimensions; undocumented attributes are marked ``Not stated in docs.''
 
-Minimal byte-stuffing protocols such as SLIP replace delimiter bytes (\texttt{0xC0}) with two-byte escape sequences, offering variable expansion up to $2\times$ payload size and providing no checksum, variable identifiers, permissions, or acknowledgments. COBS~\cite{cheshire1999cobs} eliminates internal delimiter occurrences with bounded overhead of 1 byte per 254 bytes, making it well suited to deterministic buffer bounds on small microcontrollers.
+SLIP uses byte escaping around \texttt{0xC0} with up to $2\times$ worst-case expansion and omits checksums, identifiers, permissions, and acknowledgments. COBS~\cite{cheshire1999cobs} eliminates internal delimiter occurrences with bounded overhead of at most 1~byte per 254~bytes, simplifying fixed-buffer bounds on memory-constrained microcontrollers.
 
-Arduino and microcontroller packet libraries build directly on COBS or start-byte framing. PowerBroker2's SerialTransfer~\cite{serialtransfer_repo} transfers ID-indexed payloads of 0--255 bytes protected by CRC-8 (polynomial \texttt{0x9B}; earlier 3.x releases employed COBS with start/stop markers, while 4.0.0 uses a start byte \texttt{0x7E}, packet ID, length, and CRC-8). It dispatches callbacks or exposes \texttt{bytesRead} for user checks without built-in protocol acknowledgments or read-only memory guards. AP\_SerialTransfer~\cite{ap_serialtransfer_repo} adapts packetized UART transfer to ESP-IDF with CRC-16 and packet sequence tracking; explicit variable-level permission schemas and built-in ACK semantics are not stated in docs.
+PowerBroker2's SerialTransfer~\cite{serialtransfer_repo} transfers ID-tagged payloads of 0--255~bytes with CRC-8 (\texttt{0x9B}; \texttt{v3.x} used COBS, while \texttt{v4.0.0} uses start byte \texttt{0x7E}, packet ID, length byte, payload, and trailing CRC-8). Applications inspect \texttt{bytesRead} and dispatch callbacks manually; it has no built-in ACK, read-only guard, or length table. AP\_SerialTransfer~\cite{ap_serialtransfer_repo} targets ESP-IDF with start/length framing and CRC-16, while per-variable permission enforcement and built-in ACKs are not stated in docs.
 
-Higher-layer frameworks add stronger integrity or schema typing at differing resource footprints. Cyphal/serial~\cite{cyphal_serial_spec} encapsulates transfers over serial links using COBS with \texttt{0x00} delimiters and separate header and payload CRC-32C checksums, pairing subject/service IDs with Data Structure Description Language (DSDL) definitions. The Rust \texttt{pcobs} crate~\cite{pcobs_docs} composes Postcard serialization, CRC-16 error checking, and in-place COBS encoding on caller-supplied stack buffers (\texttt{no\_std}, zero allocation). Modbus RTU targets multi-drop RS-485 industrial buses using 3.5-character inter-frame silence timing, CRC-16, function codes, and register-level exception responses. General binary serializers such as Protocol Buffers and CBOR encode self-describing fields and lengths, yet neither provides wire framing, CRC checks, nor link acknowledgments on their own.
+Among higher-layer protocols, Cyphal/serial~\cite{cyphal_serial_spec} uses COBS with \texttt{0x00} delimiters, CRC-32C integrity checks, and Data Structure Description Language (DSDL) schemas across vehicular/robotics buses. The Rust \texttt{pcobs} crate~\cite{pcobs_docs} composes Postcard serialization, CRC-16 checking, and in-place COBS encoding on caller buffers (\texttt{no\_std}, zero heap allocation). Modbus~RTU targets multi-drop RS-485 buses with silence-gap framing, CRC-16, and register exceptions. Generic codecs (Protobuf, CBOR) serialize schemas without transport framing, CRC integrity, or link acknowledgments.
 
-Notice that BAVA operates strictly in a narrow niche between bare framing helpers (SerialTransfer, \texttt{pcobs}) and full transport/serialization stacks (Cyphal/serial): it integrates framing, integrity, and RAM commit gating inside one small static C99 state machine. Quantitative head-to-head benchmarking against SerialTransfer or other baselines is omitted from this preprint, and no empirical performance superiority over existing libraries is claimed here.
+BAVA occupies a validation-first middle ground between framing-only helpers (SerialTransfer, Plain COBS+CRC-16, \texttt{pcobs}) and full serialization stacks (Cyphal/serial). As Section~\ref{sec:eval} quantifies, BAVA trades lower latency and higher throughput of framing-only baselines for pre-commit dictionary enforcement.
 
 \begin{table*}[t]
 \centering
@@ -83,18 +82,18 @@ Notice that BAVA operates strictly in a narrow niche between bare framing helper
 \label{tab:related_work}
 \scriptsize
 \setlength{\tabcolsep}{3pt}
-\begin{tabular}{@{}L{0.92in} L{0.85in} L{0.82in} L{0.85in} L{0.96in} L{0.78in} L{1.42in}@{}}
+\begin{tabular}{@{}L{0.94in} L{0.85in} L{0.80in} L{0.85in} L{0.96in} L{0.78in} L{1.40in}@{}}
 \toprule
-\textbf{Library / Protocol} & \textbf{Framing} & \textbf{Integrity} & \textbf{Dict. / ID Semantics} & \textbf{Perm. / Size Checks} & \textbf{ACK} & \textbf{Notes} \\
+\textbf{Library / Protocol} & \textbf{Framing} & \textbf{Integrity} & \textbf{Dict.\ / ID Semantics} & \textbf{Perm.\ / Size Checks} & \textbf{ACK} & \textbf{Notes} \\
 \midrule
-SLIP & \texttt{0xC0}/\texttt{0xDB} byte escape & None & None & None & None & Minimal IP framing; worst-case $2\times$ expansion \\
-SerialTransfer~\cite{serialtransfer_repo} & COBS (v3) / \texttt{0x7E} + len (v4) & CRC-8 (\texttt{0x9B}) & 8-bit packet ID; callback table & User checks \texttt{bytesRead}; no RO flag & None built-in & Arduino/I2C/SPI; 0--255 B dynamic payload \\
-AP\_SerialTransfer~\cite{ap_serialtransfer_repo} & Start/len packet framing & CRC-16 & Packet/seq. IDs & Not stated in docs & Not stated in docs & ESP-IDF packet UART component \\
-Cyphal/serial~\cite{cyphal_serial_spec} & COBS + \texttt{0x00} delimiter & Header \& payload CRC-32C & Subject/service IDs (DSDL) & Typed DSDL deserialization; RO not stated in docs & Service responses (not for pub/sub) & Vehicular/robotics bus transport over serial \\
-\texttt{pcobs}~\cite{pcobs_docs} & In-place COBS (\texttt{cobsin}) & CRC-16 & Type-driven via Postcard/serde & Postcard length/bounds check; no RO table & None built-in & Zero-allocation Rust \texttt{no\_std} crate \\
-Modbus RTU & 3.5-char silence gap & CRC-16 & Function code + register addr. & Exception codes for bad addr./func. & Reply / exception frame & Multi-drop RS-485 fieldbus standard \\
-Protobuf / CBOR & None (codec only) & None & Field tag / schema key & Length bounds in decoder config & None & Serialization format; requires outer framing \\
-\textbf{BAVA v2.0 (This Work)} & COBS + \texttt{0x00} delimiter & CRC-16/CCITT-FALSE & 8-bit ID-to-pointer table (max 32) & Exact size match + \texttt{READ\_ONLY} / \texttt{READ\_WRITE} & Deferred \texttt{WRITE\_ACK} / \texttt{READ\_RESP} & Static C99 commit gate; 32 B max payload \\
+SLIP & \texttt{0xC0}/\texttt{0xDB} escape & None & None & None & None & Minimal IP framing; up to $2\times$ expansion \\
+SerialTransfer~\cite{serialtransfer_repo} & \texttt{0x7E} + len (\texttt{v4.0.0}) & CRC-8 (\texttt{0x9B}) & 8-bit packet ID; callbacks & App inspects \texttt{bytesRead}; no RO flag & None built-in & 0--255~B dynamic payload; 560~B handle \\
+AP\_SerialTransfer~\cite{ap_serialtransfer_repo} & Start/len framing & CRC-16 & Packet/seq.\ IDs & Not stated in docs & Not stated in docs & ESP-IDF packet UART component \\
+Cyphal/serial~\cite{cyphal_serial_spec} & COBS + \texttt{0x00} delim. & CRC-32C checks & Subject/service IDs (DSDL) & Typed DSDL deserialization; RO N/A & Service responses & Vehicular/robotics bus transport \\
+\texttt{pcobs}~\cite{pcobs_docs} & In-place COBS & CRC-16 & Postcard/serde types & Decoder bounds; no RO table & None built-in & Zero-allocation Rust \texttt{no\_std} crate \\
+Modbus RTU & 3.5-char silence & CRC-16 & Function + register addr. & Exception codes & Reply / exception & Multi-drop RS-485 fieldbus standard \\
+Protobuf / CBOR & None (codec only) & None & Field tag / key & Decoder length bounds & None & Requires external transport \& CRC \\
+\textbf{BAVA~v2.2.0 (This Work)} & COBS + \texttt{0x00} delim. & CRC-16/CCITT-FALSE & 8-bit ID-to-pointer table & Exact size + masked \texttt{RO/RW} & Deferred \texttt{WRITE\_ACK} / \texttt{READ\_RESP} & Static C99 commit gate; 1--255~B payload (32~B default) \\
 \bottomrule
 \end{tabular}
 \end{table*}
@@ -103,16 +102,16 @@ Protobuf / CBOR & None (codec only) & None & Field tag / schema key & Length bou
 
 \subsection{Fault Model}
 
-BAVA evaluates correctness against three fault classes encountered on point-to-point embedded serial links:
+BAVA addresses three fault classes on two-node serial links:
 \begin{enumerate}
-    \item \emph{Syntactic faults:} Channel noise or UART overrun causing single-bit flips, multi-bit bursts, frame truncation prior to delimiter arrival, spurious \texttt{0x00} bytes injected mid-frame, or corruption of the COBS overhead code byte.
-    \item \emph{Semantic faults:} Well-formed frames carrying invalid metadata or unauthorized operations, including unknown commands, declared lengths exceeding \texttt{BAVA\_MAX\_PAYLOAD}, unregistered variable IDs (\texttt{BAVA\_STATUS\_ERR\_NOT\_FOUND}), payload lengths differing from the registered variable size (\texttt{BAVA\_STATUS\_ERR\_SIZE}), and remote \texttt{WRITE} requests targeting read-only variables (\texttt{BAVA\_STATUS\_ERR\_RO}).
-    \item \emph{Transactional faults:} Dropped or delayed acknowledgments, absent or unpowered receivers causing transmitter hang risk, or application overlap attempting a new transfer while awaiting an acknowledgment (\texttt{BAVA\_STATUS\_ERR\_BUSY}, \texttt{BAVA\_STATUS\_ERR\_TIMEOUT}).
+    \item \emph{Syntactic faults:} Line noise or timing glitches causing single-bit flips, multi-bit bursts, byte drops/insertions, premature \texttt{0x00} truncation, corrupted COBS overhead codes, pre-frame noise bytes, or corrupted trailing delimiters.
+    \item \emph{Semantic faults:} CRC-valid frames carrying unsupported commands, declared lengths exceeding \texttt{BAVA\_MAX\_PAYLOAD}, unregistered identifiers (\texttt{BAVA\_STATUS\_ERR\_NOT\_FOUND}), mismatched lengths (\texttt{BAVA\_STATUS\_ERR\_SIZE}), or \texttt{WRITE} attempts targeting read-only variables (\texttt{BAVA\_STATUS\_ERR\_RO}).
+    \item \emph{Transactional faults:} Dropped ACKs, late/unsolicited replies arriving after timeout or for an unrelated command/ID, or concurrent TX attempts while \texttt{is\_waiting\_ack} is active (\texttt{BAVA\_STATUS\_ERR\_BUSY}, \texttt{BAVA\_STATUS\_ERR\_TIMEOUT}, \texttt{BAVA\_STATUS\_ERR\_NO\_CALLBACK}).
 \end{enumerate}
 
 \subsection{Five-Layer Architecture}
 
-As illustrated in Fig.~\ref{fig:arch}, BAVA organizes communication into five stacked responsibilities centered on an explicit \emph{commit gate} between wire decoding and application RAM:
+As shown in Fig.~\ref{fig:arch}, BAVA structures link handling into five layers converging at a fail-closed commit gate before application memory:
 
 \begin{figure*}[t]
 \centering
@@ -127,13 +126,13 @@ As illustrated in Fig.~\ref{fig:arch}, BAVA organizes communication into five st
 \node[layer, text width=3.05cm] (L1) {\textbf{1. Transport Adapter}\\ \texttt{bava\_process\_byte()}\\ \texttt{tx\_callback()}};
 \node[layer, text width=2.15cm, right=of L1] (L2) {\textbf{2. Framing Layer}\\ COBS + \texttt{0x00} delim.\\ (Gates 1 \& 2)};
 \node[layer, text width=2.30cm, right=of L2] (L3) {\textbf{3. Integrity Layer}\\ CRC-16/CCITT-FALSE\\ (Gates 3 \& 4)};
-\node[gate, right=of L3] (L4) {\textbf{4. Dict. \& Commit Gate}\\ ID, Size, \texttt{RO/RW}\\ Critical Section (Gate 5)};
+\node[gate, right=of L3] (L4) {\textbf{4. Dict.\ \& Commit Gate}\\ ID, Size, Masked \texttt{RO/RW}\\ Critical Section (Gate 5)};
 \node[layer, text width=2.70cm, right=of L4] (L5) {\textbf{5. Transaction Layer}\\ \texttt{is\_waiting\_ack}\\ \texttt{bava\_poll()} / \texttt{tick()}};
 
 \node[layer, above=0.55cm of L4, minimum height=0.78cm, text width=3.50cm, fill=green!7] (APP) {\textbf{Application Memory}\\ Registered Variables (\texttt{var\_ptr}, \texttt{updated})};
-\node[reject, text width=2.15cm, below=0.50cm of L2] (R12) {Drop + Wait \texttt{0x00}\\ (\texttt{framing} cnt)};
-\node[reject, text width=2.25cm, below=0.50cm of L3] (R34) {Drop + Wait \texttt{0x00}\\ (\texttt{length} / \texttt{crc} cnt)};
-\node[reject, text width=2.45cm, below=0.50cm of L4] (R5) {No Commit + Status\\ (\texttt{ERR\_RO/SIZE/ID})};
+\node[reject, text width=2.15cm, below=0.50cm of L2] (R12) {Drop + Wait \texttt{0x00}\\ (\texttt{gate1} / \texttt{gate2})};
+\node[reject, text width=2.25cm, below=0.50cm of L3] (R34) {Drop + Wait \texttt{0x00}\\ (\texttt{gate3} / \texttt{gate4})};
+\node[reject, text width=2.45cm, below=0.50cm of L4] (R5) {No Commit + Status\\ (\texttt{gate5\_*} + Reply)};
 
 \draw[arr] (L1) -- (L2);
 \draw[arr] (L2) -- (L3);
@@ -147,42 +146,48 @@ As illustrated in Fig.~\ref{fig:arch}, BAVA organizes communication into five st
 \draw[arr] (L4) -- (R5);
 \draw[arr] (R5.east) -| (L5.south);
 \end{tikzpicture}
-\caption{Five-layer BAVA validation pipeline. Wire bytes enter through the transport callback and must traverse Gates 1--5 sequentially before reaching application memory inside an interrupt-disabled critical section; failures are isolated to rejection counters or deferred negative status responses.}
+\caption{Five-layer BAVA~v2.2.0 validation pipeline. Incoming bytes traverse Gates~1--5 before writing application RAM under a platform critical section; Gate~5 rejections return explicit status responses without modifying target memory.}
 \label{fig:arch}
 \end{figure*}
 
 \begin{enumerate}
-    \item \emph{Transport Adapter:} Abstracts any ordered byte channel via a single user transmit callback (\texttt{bava\_tx\_cb\_t}) and a non-blocking per-byte ingestion function (\texttt{bava\_process\_byte()}).
-    \item \emph{Framing:} Encapsulates frames using COBS with a \texttt{0x00} end-of-frame delimiter, preventing payload zero bytes from masquerading as frame boundaries and eliminating byte-stuffing size variability within the 32-byte payload envelope.
-    \item \emph{Integrity:} Computes CRC-16/CCITT-FALSE (polynomial \texttt{0x1021}, initial value \texttt{0xFFFF}, unreflected) over \texttt{CMD}, \texttt{ID}, \texttt{LEN}, and \texttt{PAYLOAD} bytes incrementally on both TX and RX paths without requiring a CRC lookup table in RAM.
-    \item \emph{Dictionary and Commit Gate:} Binds 8-bit variable identifiers to typed memory pointers, byte sizes, permissions (\texttt{BAVA\_PERM\_READ\_ONLY} or \texttt{BAVA\_PERM\_READ\_WRITE}), and optional endianness tags (\texttt{BAVA\_TYPE\_U16}, \texttt{BAVA\_TYPE\_U32}) inside a fixed static array. Writes commit inside a platform interrupt-disabled critical section only after ID, permission, and exact size checks succeed.
-    \item \emph{Transaction:} Maintains single-transaction pacing (\texttt{is\_waiting\_ack}), decouples ISR byte ingestion from outbound ACKs via \texttt{pending\_ack\_tx} flags serviced in \texttt{bava\_poll()}, and enforces deterministic inactivity and ACK timeout expiry via \texttt{bava\_tick()}.
+    \item \emph{Transport Adapter:} Connects to any ordered byte channel via \texttt{bava\_tx\_cb\_t} and byte-by-byte ingestion through \texttt{bava\_process\_byte()}.
+    \item \emph{Framing:} Encodes raw frames with COBS (supporting \texttt{0xFF} continuation blocks via \texttt{is\_cobs\_distance\_255}) and a trailing \texttt{0x00} delimiter, checking frame bounds (Gate~1) and delimiter-time COBS distance completion (\texttt{cobs\_distance == 1U}, Gate~2).
+    \item \emph{Integrity:} Checks command validity and \texttt{LEN} ceiling (Gate~3) and computes incremental bitwise CRC-16/CCITT-FALSE (\texttt{0x1021}, init \texttt{0xFFFF}, unreflected) over \texttt{CMD}, \texttt{ID}, \texttt{LEN}, and \texttt{PAYLOAD} (Gate~4) with zero RAM lookup table.
+    \item \emph{Dictionary and Commit Gate:} Maps 8-bit identifiers to \texttt{var\_ptr}, exact \texttt{size}, and combined access/type permissions (\texttt{BAVA\_PERM\_MASK = 0x0FU}, \texttt{BAVA\_TYPE\_MASK = 0xF0U}). Writes commit inside \texttt{BAVA\_CRITICAL\_ENTER()}/\texttt{EXIT()} only after lower-nibble access permission and exact length checks pass (Gate~5).
+    \item \emph{Transaction:} Serializes outbound TX via \texttt{bava\_tx\_lock()}, guards \texttt{is\_waiting\_ack} inside both lock and critical section, dispatches deferred \texttt{pending\_ack\_tx} / \texttt{pending\_read\_resp\_tx} replies in \texttt{bava\_poll()}, and expires RX/TX timeouts atomically via \texttt{bava\_tick()}.
 \end{enumerate}
 
 \subsection{Operational Invariants}
 
-The C99 state machine and dictionary logic enforce five design invariants (\textbf{I1}--\textbf{I5}):
 \begin{itemize}
-    \item \textbf{I1 (Fail-Closed Commit):} No byte is written to a registered application variable before all five validation gates pass.
-    \item \textbf{I2 (Commit-Before-ACK):} A positive acknowledgment (\texttt{BAVA\_WRITE\_ACK} carrying \texttt{BAVA\_STATUS\_OK}) is queued only after \texttt{bava\_internal\_update()} commits the payload and marks \texttt{updated = true}. Frames rejected at Gates 1--4 trigger no ACK; frames rejected at Gate 5 queue the corresponding error status (\texttt{ERR\_RO}, \texttt{ERR\_SIZE}, or \texttt{ERR\_NOT\_FOUND}) without touching variable memory.
-    \item \textbf{I3 (Side-Effect-Free Rejection):} Any frame failing a validation gate modifies zero bytes in registered variables and records the failure via receiver state transitions, error callback codes, or explicit rejection counters.
-    \item \textbf{I4 (Static and Bounded Footprint):} All protocol buffers, parser variables, and dictionary slots live statically inside \texttt{bava\_handle\_t}; the library executes zero heap allocations (\texttt{0} byte heap delta) during initialization and operation.
-    \item \textbf{I5 (Delimiter Resynchronization):} After any byte-level framing, command, length, or integrity error, the receiver transitions to \texttt{BAVA\_STATE\_WAIT\_ZERO} (discarding non-zero bytes) or immediately resets to \texttt{BAVA\_STATE\_WAIT\_OVERHEAD} upon encountering the next \texttt{0x00} delimiter.
+    \item \textbf{I1 (Fail-Closed Commit):} No byte is committed to a registered variable unless Gates~1--5 all pass and the lower-nibble permission strictly equals \texttt{BAVA\_PERM\_READ\_WRITE}.
+    \item \textbf{I2 (Commit-Before-ACK):} A positive \texttt{BAVA\_WRITE\_ACK} (\texttt{BAVA\_STATUS\_OK}) is queued only after \texttt{bava\_internal\_update()} commits the payload and sets \texttt{updated = true}. Gates~1--4 emit no ACK; Gate~5 rejections queue \texttt{ERR\_RO}, \texttt{ERR\_SIZE}, or \texttt{ERR\_NOT\_FOUND}.
+    \item \textbf{I3 (Side-Effect-Free Rejection):} Failed frames and unmatched responses modify zero application variables and report rejections strictly via per-gate counters or \texttt{error\_callback}.
+    \item \textbf{I4 (Static and Bounded Footprint):} All state, dictionary slots, and TX/COBS/RX buffers reside inside \texttt{bava\_handle\_t} with zero dynamic heap allocation (\texttt{sizeof(bava\_handle\_t) = 688}~B on ESP32 for default \texttt{32}-byte max payload).
+    \item \textbf{I5 (Delimiter Resynchronization):} Any framing, header, or CRC failure enters \texttt{BAVA\_STATE\_WAIT\_ZERO} or resets immediately via \texttt{bava\_rx\_reset\_to\_overhead()} to \texttt{BAVA\_STATE\_WAIT\_OVERHEAD} at the next \texttt{0x00} delimiter.
 \end{itemize}
 
-\section{Operation Flow and Implementation}
+\section{Implementation and v2.2.0 Hardening}\label{sec:impl}
 
-\subsection{Transmit Path}
+\subsection{Transmit Path and Zero-Stack Dictionary Snapshot}
 
-An application initiates an outbound variable write via \texttt{bava\_send\_write(handle, id)} (or \texttt{bava\_send\_raw\_write()} / \texttt{bava\_send\_read()}). First, the transmitter checks \texttt{is\_waiting\_ack} and immediately returns \texttt{BAVA\_STATUS\_ERR\_BUSY} if a prior acknowledged request remains pending. Next, \texttt{bava\_internal\_send\_packet()} acquires the platform transmit lock (\texttt{bava\_tx\_lock()}), converts 2-byte or 4-byte scalars to big-endian wire order if tagged with \texttt{BAVA\_TYPE\_U16} or \texttt{BAVA\_TYPE\_U32}, constructs the decoded frame \texttt{CMD | ID | LEN | PAYLOAD | CRC\_LOW | CRC\_HIGH} while updating the running CRC-16, and runs \texttt{tx\_cobs\_encode()} into \texttt{cobs\_buffer} appended with \texttt{0x00}. Crucially, for \texttt{WRITE} and \texttt{READ} transactions, \texttt{waiting\_ack\_id}, \texttt{tx\_timestamp}, and \texttt{is\_waiting\_ack = true} are armed inside an IRQ critical section \emph{before} invoking \texttt{tx\_callback()}, eliminating a race condition if a fast peer reply triggers the RX interrupt before the TX callback returns. Finally, \texttt{bava\_tx\_unlock()} releases the TX lock.
+Outbound requests start in \texttt{bava\_send\_write()}, \texttt{bava\_send\_raw\_write()}, or \texttt{bava\_send\_read()}. First, callers guard against \texttt{NULL} handles and check \texttt{is\_waiting\_ack} under \texttt{BAVA\_CRITICAL\_ENTER()}. To eliminate cross-caller check-then-act races between checking \texttt{is\_waiting\_ack} and writing \texttt{tx\_buffer}, \texttt{bava\_internal\_send\_packet()} checks \texttt{tx\_callback == NULL} early (returning \texttt{BAVA\_STATUS\_ERR\_NO\_CALLBACK = 0x05}), acquires \texttt{bava\_tx\_lock()}, and \emph{rechecks} \texttt{is\_waiting\_ack} inside a critical section before writing any TX buffer byte.
 
-\subsection{Receive Five-Gate Pipeline}
+For dictionary-backed sends (\texttt{BAVA\_WRITE}, \texttt{BAVA\_READ\_RESP}), \texttt{bava\_snapshot\_var\_to\_tx\_buf()} copies the variable payload under a critical section directly into \texttt{\&tx\_buffer[3]} with zero extra stack buffer, then performs optional in-place big-endian conversion strictly for scalars tagged with \texttt{BAVA\_TYPE\_U16} or \texttt{BAVA\_TYPE\_U32}; \texttt{BAVA\_TYPE\_RAW} remains strictly byte-exact (no blanket byte swapping on multi-field structs). After computing incremental CRC-16 and running \texttt{tx\_cobs\_encode()}, \texttt{waiting\_ack\_id}, \texttt{waiting\_ack\_cmd}, \texttt{tx\_timestamp}, and \texttt{is\_waiting\_ack = true} are armed atomically inside a critical section \emph{before} invoking \texttt{tx\_callback()}, preventing reply-before-arm races. \texttt{bava\_send\_read()} also verifies local registration before sending a \texttt{READ} request.
 
-Incoming bytes feed one at a time into \texttt{bava\_process\_byte()}, executing the five-gate receive pipeline summarized in Table~\ref{tab:gates}. Before evaluating payload semantics, incoming frames pass through a state machine (\texttt{bava\_rx\_state\_t}) spanning \texttt{WAIT\_OVERHEAD}, \texttt{READ\_CMD}, \texttt{READ\_ID}, \texttt{READ\_LEN}, \texttt{READ\_PAYLOAD}, \texttt{READ\_CRC1}, \texttt{READ\_CRC2}, \texttt{VERIFY\_DELIMITER}, and the error sink \texttt{WAIT\_ZERO}.
+\subsection{Receive Pipeline, COBS \texttt{0xFF} Continuation, and Response Gating}
+
+Incoming bytes step through \texttt{bava\_process\_byte()} (Table~\ref{tab:gates}). Version~2.2.0 addresses three framing and response-handling defects identified during static audit:
+\begin{itemize}
+    \item \emph{Frame Sizing and COBS \texttt{0xFF} Decoding:} \texttt{BAVA\_RAW\_FRAME\_MAX\_SIZE} is set accurately to \texttt{BAVA\_MAX\_PAYLOAD + 5U} (\texttt{CMD} + \texttt{ID} + \texttt{LEN} + 2~CRC bytes), and \texttt{BAVA\_MAX\_PAYLOAD} is compile-time bounded to \texttt{1..255U} alongside \texttt{BAVA\_EXCEEDS\_MAX\_PAYLOAD()} (\texttt{\#if (BAVA\_MAX\_PAYLOAD < 255U)}) to remain warning-free under \texttt{-Werror=type-limits}. When payloads exceed 248~bytes and contain 254+ consecutive non-zero bytes, \texttt{is\_cobs\_distance\_255} suppresses insertion of an artificial \texttt{0x00} at block completion.
+    \item \emph{Delimiter-Time Structural Check (\texttt{gate2\_cobs}):} Upon receiving \texttt{0x00} in \texttt{BAVA\_STATE\_VERIFY\_DELIMITER}, the parser verifies \texttt{cobs\_distance == 1U} prior to checking CRC-16, incrementing \texttt{stats.gate2\_cobs++} and resetting on mismatch.
+    \item \emph{Strict Response Matching and Error Reporting:} Inbound \texttt{BAVA\_WRITE\_ACK} and \texttt{BAVA\_READ\_RESP} frames set \texttt{matched = true} only if \texttt{is\_waiting\_ack \&\& waiting\_ack\_id == rx\_id \&\& (waiting\_ack\_cmd | 0x80U) == rx\_cmd}. Unmatched or late responses release the critical section, reset \texttt{rx\_state} and \texttt{is\_cobs\_distance\_255} via \texttt{bava\_rx\_reset\_to\_overhead()}, and touch zero stats or memory. Matched zero-length \texttt{WRITE\_ACK} frames invoke \texttt{error\_callback} with \texttt{BAVA\_ERR\_INVALID\_PAYLOAD\_LENGTH} (alias for \texttt{BAVA\_STATUS\_ERR\_INVALID\_PAYLOAD\_LENGTH = 0x12}), while failed \texttt{bava\_internal\_update()} commits on \texttt{READ\_RESP} increment \texttt{gate5\_*} counters and invoke \texttt{error\_callback} outside critical sections.
+\end{itemize}
 
 \begin{table}[t]
 \centering
-\caption{Five-Gate Receive Validation Pipeline}
+\caption{Five-Gate Receive Validation Pipeline in \texttt{bava\_state.c}}
 \label{tab:gates}
 \scriptsize
 \setlength{\tabcolsep}{3pt}
@@ -190,73 +195,69 @@ Incoming bytes feed one at a time into \texttt{bava\_process\_byte()}, executing
 \toprule
 \textbf{Gate} & \textbf{Check Name} & \textbf{Failure Condition / Action} & \textbf{Counter} \\
 \midrule
-Gate 1 & Frame Bound & Empty frame or overlong byte stream in \texttt{VERIFY\_DELIMITER} / missing delimiter $\rightarrow$ reset to \texttt{WAIT\_ZERO} & \texttt{framing} \\
-Gate 2 & COBS Structure & Premature \texttt{0x00} termination or COBS code jump out of alignment $\rightarrow$ discard frame & \texttt{framing} \\
-Gate 3 & Header Sanity & Unsupported \texttt{CMD} or \texttt{LEN > BAVA\_MAX\_PAYLOAD} (\texttt{32}) $\rightarrow$ \texttt{WAIT\_ZERO} + error callback & \texttt{framing} / \texttt{length} \\
-Gate 4 & Integrity (CRC-16) & \texttt{incoming\_crc} $\neq$ \texttt{current\_crc} at \texttt{0x00} delimiter $\rightarrow$ discard frame, zero RAM touched & \texttt{crc} \\
-Gate 5 & Dictionary \& Commit & ID missing (\texttt{ERR\_NOT\_FOUND}), RO write (\texttt{ERR\_RO}), or size mismatch (\texttt{ERR\_SIZE}); else atomic commit & \texttt{semantic} \\
+Gate 1 & Frame Bound & Premature \texttt{0x00} or trailing non-zero in \texttt{VERIFY\_DELIMITER} $\rightarrow$ \texttt{WAIT\_OVERHEAD} / \texttt{WAIT\_ZERO} & \texttt{gate1\_frame\_bound} \\
+Gate 2 & COBS Structure & At \texttt{0x00} in \texttt{VERIFY\_DELIMITER}, \texttt{cobs\_distance != 1U} $\rightarrow$ discard \& reset & \texttt{gate2\_cobs} \\
+Gate 3 & Header Sanity & Invalid \texttt{CMD} or \texttt{BAVA\_EXCEEDS\_MAX\_PAYLOAD(rx\_len)} $\rightarrow$ \texttt{WAIT\_ZERO} + error cb & \texttt{gate3\_header} \\
+Gate 4 & Integrity (CRC-16) & \texttt{incoming\_crc != current\_crc} at \texttt{0x00} $\rightarrow$ discard, zero RAM written & \texttt{gate4\_crc} \\
+Gate 5 & Dictionary \& Commit & Unregistered ID, length mismatch, or \texttt{(perm \& 0x0FU) != READ\_WRITE} $\rightarrow$ status reply & \texttt{gate5\_not\_found} / \texttt{size} / \texttt{ro} \\
 \bottomrule
 \end{tabular}
 \end{table}
 
 \subsection{Worked Byte Example}
 
-Consider a node executing \texttt{bava\_send\_write()} for variable ID \texttt{0x01} holding the 1-byte value \texttt{0x2A} (\texttt{BAVA\_WRITE = 0x02}, $N = 1$):
+Consider \texttt{bava\_send\_write()} for ID~\texttt{0x01} holding 1~byte \texttt{0x2A} (\texttt{BAVA\_WRITE = 0x02}, $N = 1$):
 \begin{enumerate}
-    \item \emph{CRC-16 computation:} Initializing \texttt{crc = 0xFFFF} and stepping \texttt{bava\_crc\_update()} across \texttt{02 01 01 2A} with polynomial \texttt{0x1021} yields \texttt{0xE881}. Packed low-byte first, the decoded frame ($N + 5 = 6$ bytes) is:
-    \[
-    \texttt{02 01 01 2A 81 E8}
-    \]
-    \item \emph{Wire encoding:} Because none of the six bytes equal \texttt{0x00}, COBS prepends a single distance code \texttt{0x07} and appends \texttt{0x00}, yielding an 8-byte wire frame ($N + 7$ bytes):
-    \[
-    \texttt{07 02 01 01 2A 81 E8 00}
-    \]
-    \item \emph{Single-byte corruption walkthrough:} Suppose UART line noise flips the least significant bit of the payload byte (\texttt{0x2A} $\rightarrow$ \texttt{0x2B}), turning the wire sequence into \texttt{07 02 01 01 2B 81 E8 00}. Tracing the receiver gates:
-    \begin{itemize}
-        \item \emph{Gate 1 (Frame Bound):} Total wire length is 8 bytes, within $[7, 41]$, ending at \texttt{0x00}; passes.
-        \item \emph{Gate 2 (COBS Structure):} Distance \texttt{0x07} counts six non-zero bytes cleanly before \texttt{0x00}; passes.
-        \item \emph{Gate 3 (Header Sanity):} \texttt{CMD = 0x02} is a valid write and \texttt{LEN = 0x01} $\le$ \texttt{32}; passes.
-        \item \emph{Gate 4 (Integrity):} Running CRC-16 over \texttt{02 01 01 2B} evaluates to \texttt{0xF8A0}, whereas \texttt{incoming\_crc} decoded from \texttt{81 E8} is \texttt{0xE881}. Because \texttt{0xF8A0} $\neq$ \texttt{0xE881}, \textbf{Gate 4 rejects the frame} on arrival of \texttt{0x00} and transitions cleanly to \texttt{WAIT\_OVERHEAD}.
-        \item \emph{Gate 5 (Unreachable):} \texttt{bava\_internal\_update()} is not called; variable \texttt{0x01} retains its prior state, no \texttt{WRITE\_ACK} is queued, and the \texttt{crc} rejection counter increments.
-    \end{itemize}
+    \item Stepping \texttt{bava\_crc\_update()} from \texttt{0xFFFF} over \texttt{02 01 01 2A} yields \texttt{0xE881} (little-endian: \texttt{81 E8}), forming the $N+5=6$-byte decoded frame \texttt{02 01 01 2A 81 E8}.
+    \item COBS prepends \texttt{0x07} and appends \texttt{0x00}, producing the 8-byte wire frame ($N+7$, within the default 32-byte payload range $[7, 39]$): \texttt{07 02 01 01 2A 81 E8 00}.
+    \item If noise flips bit~0 of the payload (\texttt{0x2A} $\rightarrow$ \texttt{0x2B}), Gate~1 (8~bytes ending at \texttt{0x00}), Gate~2 (\texttt{cobs\_distance == 1U}), and Gate~3 (\texttt{CMD=0x02}, \texttt{LEN=1}) pass, while Gate~4 computes \texttt{0xF8A0} $\neq$ \texttt{0xE881}, incrementing \texttt{gate4\_crc} and returning cleanly to \texttt{WAIT\_OVERHEAD} before Gate~5 executes.
 \end{enumerate}
 
-\subsection{Concurrency and Resynchronization Argument}
+\subsection{Zero-Heap Concurrency and ANSI C99 Portability}
 
-\textbf{ISR Safety and Critical Sections.} Calling a blocking UART transmit routine from inside a UART RX interrupt risks priority inversion or TX FIFO deadlock. BAVA decouples reception from transmission: \texttt{bava\_process\_byte()} only updates parser fields and latches \texttt{pending\_ack\_tx} (or \texttt{pending\_read\_resp\_tx}), which \texttt{bava\_poll()} atomically clears inside \texttt{BAVA\_DISABLE\_IRQ()}/\texttt{BAVA\_ENABLE\_IRQ()} before invoking \texttt{bava\_cmd\_write\_ack()} in main-loop or task context. Variable commits inside \texttt{bava\_internal\_update()} and application reads via \texttt{bava\_read\_var()} execute \texttt{memcpy()} inside platform interrupt-disabled critical sections (\texttt{portDISABLE\_INTERRUPTS} or \texttt{noInterrupts} on ESP32, \texttt{\_\_disable\_irq} on ARM Cortex-M, \texttt{irq\_lock} on Zephyr, and \texttt{cli}/\texttt{sei} on AVR), preventing half-written multi-byte values.
-
-\textbf{Resynchronization Loss Bound.} Suppose an isolated error occurs on the wire. Two cases determine frame loss under invariant \textbf{I5}:
+To compile strictly under \texttt{-std=c99 -Wall -Wextra -Werror -Wpedantic -Wconversion -Wshadow}, v2.2.0 eliminates C11 \texttt{<stdatomic.h>} and C++ \texttt{<atomic>} dependencies across all targets and removes dynamic \texttt{osMutexNew(..., NULL, 0U)} allocation:
 \begin{itemize}
-    \item \emph{Case A (In-frame byte or COBS error, trailing \texttt{0x00} intact):} Whether the error generates a false early \texttt{0x00} (rejecting at Gate 1/2) or leaves bytes corrupted until the true \texttt{0x00} (rejecting at Gate 3/4), the final \texttt{0x00} transitions the parser to \texttt{BAVA\_STATE\_WAIT\_OVERHEAD}. Hence, at most \emph{one} frame is lost before the next valid frame's overhead byte begins cleanly. (Even if an internal spurious \texttt{0x00} splits a frame in two, the remaining tail bytes enter \texttt{WAIT\_ZERO} or fail Gate 3/4 at the real \texttt{0x00}, discarding only that same original frame.)
-    \item \emph{Case B (Trailing \texttt{0x00} delimiter corrupted into non-zero byte):} The parser fails to detect the boundary of frame $k$ and continues feeding bytes of frame $k+1$ into frame $k$'s buffer (failing Gate 1 overlength or Gate 4 CRC-16) until frame $k+1$'s trailing \texttt{0x00} arrives, resetting \texttt{rx\_state} to \texttt{WAIT\_OVERHEAD}. Thus, a corrupted delimiter merges and drops at most \emph{two} consecutive frames ($k$ and $k+1$), restoring synchronization on frame $k+2$.
+    \item \emph{ESP-IDF / FreeRTOS (\texttt{ESP\_PLATFORM}):} Static \texttt{StaticSemaphore\_t} mutex (\texttt{BAVA\_TX\_LOCK\_TIMEOUT\_MS = 50U}) for TX serialization and per-handle \texttt{portMUX\_TYPE rx\_mux} spinlocks (\texttt{portENTER\_CRITICAL\_SAFE}) for dual-core SMP safety.
+    \item \emph{Zephyr RTOS (\texttt{\_\_ZEPHYR\_\_}):} Static \texttt{struct k\_mutex} TX lock and per-handle \texttt{struct k\_spinlock rx\_lock} with stack-local \texttt{k\_spinlock\_key\_t}.
+    \item \emph{ARM Cortex-M, AVR, Arduino, and Bare-Metal:} Non-blocking \texttt{volatile bool tx\_lock} try-lock returning \texttt{BAVA\_STATUS\_ERR\_BUSY} immediately on contention, paired with \texttt{PRIMASK} (ARM Cortex-M) or \texttt{SREG} (AVR) interrupt save/restore, \texttt{noInterrupts()}/\texttt{interrupts()} (generic Arduino), or user callbacks---all overrideable via \texttt{\#ifndef BAVA\_CRITICAL\_ENTER}.
 \end{itemize}
-Additionally, \texttt{bava\_check\_rx\_timeout()} runs inside both \texttt{bava\_poll()} and \texttt{bava\_tick()} to return a partially received frame back to \texttt{WAIT\_OVERHEAD} if the wire falls silent for \texttt{BAVA\_RX\_TIMEOUT} (100~ms default).
+Timeout helpers \texttt{bava\_check\_rx\_timeout()} and \texttt{bava\_tick()} perform a single critical-section check-and-reset with wraparound-safe unsigned subtraction (\texttt{>= BAVA\_RX\_TIMEOUT}, \texttt{>= BAVA\_TX\_TIMEOUT}), and invoke \texttt{error\_callback} outside locks.
 
-\subsection{Reference Implementation Summary}
+The public API (\texttt{include/bava.h}) comprises 14 functions across four translation units (\texttt{bava\_crc.c}, \texttt{bava\_dict.c}, \texttt{bava\_state.c}, \texttt{bava\_tx.c}), including \texttt{bava\_get\_stats()} and \texttt{bava\_reset\_stats()}. Static host C99 builds (default \texttt{32}, \texttt{249}, \texttt{250}, \texttt{255}, plus compile-fail guards at \texttt{0} and \texttt{256}) and Address/UndefinedBehaviorSanitizer unit checks cover COBS \texttt{0xFF} continuation, unsolicited/mismatched replies, empty \texttt{WRITE\_ACK}, bad \texttt{READ\_RESP}, tick wraparound, and concurrent TX \texttt{ERR\_BUSY} guards.
 
-The reference implementation is written in portable C99 across four translation units (\texttt{bava\_crc.c}, \texttt{bava\_dict.c}, \texttt{bava\_state.c}, \texttt{bava\_tx.c}) and one header (\texttt{include/bava.h}), compiling cleanly under \texttt{-Wall -Wextra -Werror -Wstrict-prototypes} across CMake, ESP-IDF, Zephyr RTOS, and Arduino toolchains. The public header exposes 12 functions structured around 9 core lifecycle, dictionary, streaming, and transaction operations (\texttt{bava\_init}, \texttt{bava\_register\_var}, \texttt{bava\_set\_error\_callback}, \texttt{bava\_process\_byte}, \texttt{bava\_poll}, \texttt{bava\_tick}, \texttt{bava\_send\_write}, \texttt{bava\_send\_raw\_write}, \texttt{bava\_send\_read}, \texttt{bava\_read\_var}, \texttt{bava\_var\_updated}, and \texttt{bava\_var\_clear\_update\_status}).
-
-For any payload length $N \le 32$, raw frame length is $N + 5 \le 37 < 254$; COBS therefore adds exactly one overhead byte and one delimiter byte, yielding an invariant $N + 7$ bytes on the wire regardless of payload byte content. Static memory usage measured via \texttt{sizeof(bava\_handle\_t)} on ESP32 is 644~bytes (including the 32-entry dictionary, 39-byte TX buffer, 41-byte COBS buffer, 32-byte RX buffer, and FreeRTOS \texttt{StaticSemaphore\_t} mutex storage). Scalar integers flagged with \texttt{BAVA\_TYPE\_U16} or \texttt{BAVA\_TYPE\_U32} are serialized in network byte order via \texttt{bava\_htons()}/\texttt{bava\_htonl()}; multi-field structures flagged with \texttt{BAVA\_TYPE\_RAW} are copied byte-for-byte via \texttt{memcpy()}.
-
-\section{Experimental Evaluation of BAVA}\label{sec:eval}
+\section{Experimental Evaluation}\label{sec:eval}
 
 \subsection{Research Questions}
 
-This empirical evaluation addresses three research questions over the hardware testbench:
+This study evaluates four empirical questions across two phases:
 \begin{itemize}
-    \item \textbf{RQ1 (Integrity Gate Effectiveness):} Under active syntactic wire-level faults, does any corrupted frame bypass BAVA's gates and commit corrupted data into registered application memory?
-    \item \textbf{RQ3 (Fault Isolation and Loss Recovery):} How accurately does receiver rejection accounting match injected losses, and does delimiter resynchronization prevent multi-frame cascade drops?
-    \item \textbf{RQ4 (Runtime Resource Cost):} What round-trip latency, throughput, CPU cycle overhead, heap delta, and stack footprint does BAVA incur on 32-bit microcontrollers?
+    \item \textbf{RQ1 (Syntactic Corruption Rejection):} Under 10 wire fault modes over $10^5$ frames, do corrupted frames bypass framing and CRC-16 gates to commit corrupted application memory?
+    \item \textbf{RQ2 (Semantic Fault Gating):} Over 4,000 CRC-valid malformed operations (unregistered IDs, wrong sizes, read-only writes, oversize headers), how many unauthorized commits occur relative to framing-only baselines?
+    \item \textbf{RQ3 (Recovery and Accounting):} Do sequence gaps, collateral merges, and diagnostic rejection counts reconcile exactly, and what unexplained loss rates arise across protocols?
+    \item \textbf{RQ4 (Runtime Resource Cost and v2.2.0 Delta):} What RTT, throughput, CPU cycle, RAM, and stack costs are incurred relative to framing baselines and between BAVA~v2.1.0 and hardened BAVA~v2.2.0?
 \end{itemize}
-Semantic fault injection (\textbf{RQ2}: programmatic unregistered IDs, wrong lengths, and read-only variable writes) and comparative control baselines (no-validation raw frames, plain COBS+CRC-16 without dictionary gating, and SerialTransfer) are deferred to the next experimental campaign and are excluded from this evaluation.
 
-\subsection{Bench Setup and Instrumentation}
+\subsection{Bench Setup and Baseline Parity}
 
-The experimental harness pairs an ESP32 DevKit V1 sender (Xtensa LX6 at 240~MHz) with an STM32F103 Blue Pill receiver (\texttt{BLUEPILL\_F103CB}, ARM Cortex-M3 at 72~MHz) over crossed hardware UART pins (\texttt{GPIO 16/17} $\leftrightarrow$ \texttt{PA10/PA9}, \texttt{USART1}) operating at 921,600~baud (8N1). A USB CDC/serial connection at 115,200~baud captures CSV window summaries on the ESP32 monitor, while \texttt{GPIO 4} outputs a logic pulse bounding each timed transaction for external oscilloscope verification.
+The physical testbench pairs an ESP32 DevKit~V1 sender (240~MHz) with an ESP8266 NodeMCU~v2 receiver (80~MHz, WiFi radio disabled via \texttt{WiFi.forceSleepBegin()}, swapped UART0 \texttt{D7}/\texttt{D8}) over crossed 921,600~baud UART links (\texttt{setRxBufferSize(1024)}). Monitor logs capture integer CSV output over USB Serial (115,200~baud) on ESP32 while receiver telemetry is fetched remotely at run boundaries. GPIO~4 (ESP32) and GPIO~5 / D1 (ESP8266) provide external probe markers; measured RTT includes ESP32 UART RX FIFO/idle-timeout latency (shared across all tested libraries) and therefore reflects link-plus-UART turnaround rather than pure wire propagation time.
 
-Each transaction writes a fixed 32-byte packed \texttt{TestPayload} structure (Listing~\ref{lst:payload}) to variable ID \texttt{0x05}, expanding to 39~wire bytes ($32 + 7$), while the STM32 returns an 8-byte \texttt{BAVA\_WRITE\_ACK} ($1 + 7$). Before starting window accounting or recording baseline free heap, the sender runs a 20-ACK warm-up gate using \texttt{seq\_num = 0} to synchronize FIFOs and initialize caches.
+Each data transaction transmits a 32-byte packed \texttt{TestPayload} (Listing~\ref{lst:payload}) protected by an independent IEEE~802.3 CRC-32 checksum computed before COBS encoding and re-verified on committed RX buffers. Every 75th syntactic frame (\texttt{seq \% 75 == 0}, 1,333~frames over 100,000) triggers one of 10 wire-level faults (\texttt{PRNG\_SEED = 0xBAFA2026}, rotating across modes \texttt{((seq / 75) \% 10) + 1}):
+\begin{enumerate}
+    \item Mode~1: flip COBS overhead / start byte (\texttt{wire\_buf[0] \textasciicircum= 0xFF}).
+    \item Mode~2: 2-bit mid-payload flip (\texttt{wire\_buf[size/2] \textasciicircum= 0x03}).
+    \item Mode~3: premature truncation to \texttt{(size/2) + 1} ending in stop/delimiter byte.
+    \item Mode~4: corrupt trailing CRC byte (\texttt{wire\_buf[size-2] \textasciicircum= 0xAA}, or \texttt{len-1} for SerialTransfer).
+    \item Mode~5: overwrite trailing \texttt{0x00} delimiter with \texttt{0xFF} (mutates CRC-8 on delimiterless SerialTransfer~v4.0.0).
+    \item Mode~6: PRNG single-bit flip in \texttt{0..size-2}.
+    \item Mode~7: PRNG single-byte drop in \texttt{0..size-2}.
+    \item Mode~8: PRNG byte insert ($\approx$25\% spurious delimiter, $\approx$75\% non-delimiter).
+    \item Mode~9: 1--3 non-delimiter noise bytes prepended before frame.
+    \item Mode~10: PRNG 3--5~byte contiguous XOR burst in \texttt{0..size-2}.
+\end{enumerate}
 
-\begin{lstlisting}[language=C, caption={Packed 32-byte benchmark payload with independent IEEE 802.3 CRC-32 ground truth (\texttt{BAVA\_ESP32\_Metrics\_Sender.ino}).}, label={lst:payload}]
+Timeouts are decoupled at \texttt{TX\_TIMEOUT\_MS = 25}~ms, \texttt{RX\_TIMEOUT\_MS = 100}~ms, and \texttt{WAIT\_GUARD\_MS = 45}~ms to avoid timer races between Mode~5 delimiter recovery and sender timeouts. Under \textbf{equal-reply parity} (matching wire reply size and stop-and-wait pacing, while baseline ACKs carry \texttt{seq \& 0xFF} tags), Plain COBS+CRC-16 returns a 7-byte application ACK (45~B round-trip with 38~B TX), SerialTransfer~v4.0.0 returns a 5-byte ACK via a buffering stream wrapper (41~B round-trip with 36~B TX), and BAVA returns its native 8-byte \texttt{BAVA\_WRITE\_ACK} (47~B round-trip with 39~B TX).
+
+\begin{lstlisting}[language=C, caption={Packed 32-byte benchmark payload with independent IEEE~802.3 CRC-32 truth check.}, label={lst:payload}]
 struct __attribute__((packed)) TestPayload {
     uint32_t seq_num;       /* 1..100000; 0=warmup */
     uint32_t timestamp_us;  /* ESP32 micros() */
@@ -265,83 +266,97 @@ struct __attribute__((packed)) TestPayload {
 };
 \end{lstlisting}
 
-During the active 100,000-frame benchmark (100 consecutive windows of 1,000 frames), the receiver computes an independent IEEE 802.3 CRC-32 over the first 28~bytes of every committed payload after extracting it atomically with \texttt{bava\_read\_var()}. Any mismatch against \texttt{app\_crc32} increments \texttt{silent\_corrupt}. Hardware execution cost is profiled on the ESP32 using \texttt{ESP.getCycleCount()} (isolating pure software framing by subtracting the UART write I/O cycles) and on the STM32 using the Cortex-M3 \texttt{DWT->CYCCNT} register at 72~MHz. Dynamic heap allocations are verified on ESP32 via \texttt{ESP.getFreeHeap()} and on STM32 via \texttt{sbrk(0)}.
+Following the 100,000-frame syntactic run, a 4,000-frame \textbf{RQ2} semantic campaign transmits CRC-valid frames across four 1,000-frame sub-tests: (1) unregistered IDs (\texttt{0x10..0xFF} skipping active IDs, 1--32~B), (2) registered ID~\texttt{0x05} with mismatched sizes (0--31~B), (3) writes targeting four read-only guard slots (\texttt{0x07}, \texttt{0x09}, \texttt{0x0A}, \texttt{0x0B} of sizes 1, 4, 8, and 16~B), and (4) oversize headers (33--64~B on ID~\texttt{0x05}).
 
-Every 75th frame (\texttt{seq \% 75 == 0}), the sender's \texttt{bava\_hardware\_tx\_cb()} mutates a scratch \texttt{wire\_buf} prior to UART transmission across four deterministic fault modes summarized in Table~\ref{tab:fault_schedule}. Rejected frames time out cleanly on the sender at \texttt{HARNESS\_TIMEOUT\_MS = 50}~ms, after which the sender explicitly resets \texttt{is\_waiting\_ack} and \texttt{rx\_state} before issuing the subsequent frame. To avoid link contention mid-run, the STM32 transmits zero telemetry frames during active windows and reports its accumulated \texttt{RxStatsPayload} (32~bytes, ID \texttt{0x06}) once upon receiving \texttt{SEQ\_END\_OF\_RUN = 0xFFFFFFFF}.
+\subsection{Head-to-Head Ablation Results}
+
+Table~\ref{tab:master_evidence} summarizes verified runs for \textbf{BAVA~v2.2.0} (\texttt{RUN\_ID=0x6C227CD7}), Plain COBS+CRC-16 (\texttt{0x17EB5387}), and SerialTransfer~v4.0.0 (\texttt{0x8095E7C9}), parsed directly by \texttt{benchmark/scripts/parse\_logs.py}.
+
+\begin{table*}[t]
+\centering
+\caption{Unified Hardware Ablation Results (100,000 Syntactic + 4,000 Semantic Frames at 921,600~baud, ESP32 $\rightarrow$ ESP8266)}
+\label{tab:master_evidence}
+\scriptsize
+\begin{tabular}{@{}lccc@{}}
+\toprule
+Metric & \textbf{BAVA~v2.2.0} & Plain COBS + CRC-16 & SerialTransfer~v4.0.0 \\
+\midrule
+Canonical \texttt{RUN\_ID} & \texttt{0x6C227CD7} & \texttt{0x17EB5387} & \texttt{0x8095E7C9} \\
+Wire Overhead (32\,B TX + 1\,B ACK) & 47\,B (39+8) & 45\,B (38+7) & 41\,B (36+5) \\
+Static Handle Footprint & 688\,B & 240\,B & 560\,B \\
+Sent / \texttt{OK\_ACKs} / Committed & 100,000 / 98,534 / 98,534 & 100,000 / 98,534 / 98,534 & 100,000 / 98,222 / 98,223 \\
+Injected Faults / Collateral Losses & 1,333 / 133 (Mode~5) & 1,333 / 133 (Mode~5) & 1,333 / 283 \\
+Unexplained Clean Losses & 0 (\texttt{<= 30 ppm} 95\% bound) & 0 (\texttt{<= 30 ppm} 95\% bound) & 298 (3,028~ppm obs.) \\
+Total Clean Loss Rate (fw / rounded ppm) & 1,347 / 1,348 & 1,347 / 1,348 & 5,888 / 5,889 \\
+Silent Corruptions (\texttt{CRC-32} check) & 0 & 0 & 1 (Mode~8 CRC-8 escape) \\
+Silent Corrupt 95\% Bound / Rate (ppm) & $\le$ 2,250 (2,251 rounded) & $\le$ 2,250 (2,251 rounded) & 750 obs.\ ($\le$ 3,554 95\% UB) \\
+Diag.\ Reject Events (CRC / Frame / Len / Sem) & 1,362 (277 / 883 / 202 / 0) & 1,364 (416 / 749 / 199 / 0) & 1,114 (1,113 / 0 / 0 / 1) \\
+RTT Median $p_{50}$ / $p_{99}$ (\textmu{}s) & 801 / 820 & 709 / 724 & 641 / 654 \\
+Active / Net Goodput (mean B/s) & 39,993 / 26,752 & 45,104 / 29,230 & 49,951 / 29,821 \\
+ESP32 TX Encode / ESP8266 RX Decode (avg cyc) & 7,799 / 7,199 & 2,312 / 2,095 & 990 / 13,058 \\
+Heap Delta Across 100 Windows & 0\,B & 0\,B & 0\,B \\
+\midrule
+RQ2 Outcomes (\texttt{ID} / \texttt{Size} / \texttt{RO} / \texttt{Oversize}) & 1,000 / 1,000 / 1,000 / 1,000 & 0 / 0 / 0 / 0 (4,000 pass-thru) & 0 / 0 / 0 / 0 (4,000 pass-thru) \\
+RQ2 Unauthorized Accepts (/ 4,000) & 0 (\texttt{750 ppm} 95\% bound) & 4,000 (app code responsible) & 4,000 (app code responsible) \\
+RQ2 \texttt{All\_4\_RO\_Intact} & \texttt{YES} & \texttt{YES} (unwritten) & \texttt{YES} (unwritten) \\
+\bottomrule
+\end{tabular}
+\par\vspace{4pt}
+\begin{minipage}{0.96\textwidth}
+\footnotesize\raggedright
+\textit{Notes:} \texttt{Total\_Clean\_Sent = 98,667} for all runs. For SerialTransfer~v4.0.0, \texttt{3,028~ppm obs.} uses unmasked clean frames as the denominator (\texttt{298 / 98,384}), not \texttt{Total\_Clean\_Sent} (\texttt{98,667}), whereas \texttt{Total Clean Loss Rate} divides by \texttt{98,667}. One-sided 95\% upper bounds (UB) use Rule-of-Three ($3/N$) for $k=0$ and exact Binomial Clopper--Pearson for $k=1$ ($N=1{,}333$).
+\end{minipage}
+\end{table*}
+
+\textbf{Findings for RQ1 and RQ3 (Syntactic Integrity and Recovery).} Across 100,000 syntactic frames, BAVA~v2.2.0 committed 98,534 payloads cleanly (\texttt{OK\_ACKs = Committed}, \texttt{OutOfOrder = 0}, \texttt{Dup = 0}, \texttt{Lost\_ACKs = 0}, \texttt{UART\_ORE = 0}) and recorded 0 silent corruptions across all 1,333 faulted frames (Rule-of-Three 95\% upper bound: $3 / 1{,}333 \approx 2{,}250$~ppm; 2,251~ppm rounded), matching Plain COBS+CRC-16. All 10 fault modes were rejected (\texttt{Unexpected\_ACK = 0}). Each of the 133 Mode~5 delimiter corruptions merged and dropped exactly one adjacent clean frame because Mode~5 overwrites the trailing \texttt{0x00} frame terminator itself (\texttt{Mode5\_Collateral = 133}, yielding \texttt{Total\_Clean\_Loss\_ppm = 1,347} truncated / 1,348 rounded), with \texttt{Unexplained\_Clean = 0} (30~ppm 95\% bound over 98,534 unmasked frames). Total \texttt{Missing\_Seq = 1,466} reconciles cleanly across 1,333~gaps ($1{,}333 + 133$), while \texttt{Diag\_Reject\_Events = 1,362} reflects occasional mid-frame spurious \texttt{0x00} splits in Mode~8. By contrast, under this same fault injector, SerialTransfer~v4.0.0 skipped Mode~9 non-\texttt{0x7E} pre-frame noise (133/133 recovered cleanly), suffered length-dependent merges in Modes~3 and~7 (283 collateral losses) plus 298 unexplained burst losses and 1 silent CRC-8 escape on Mode~8 (\texttt{Silent\_Corrupt = 1}), though 0/1,333 vs.\ 1/1,333 silent corruptions is not statistically significant ($p = 1.0$).
+
+\textbf{Findings for RQ2 (Semantic Gate).} BAVA~v2.2.0 rejected 4,000 of 4,000 CRC-valid semantic faults (\texttt{NOT\_FOUND = 1,000}, \texttt{SIZE = 1,000}, \texttt{RO = 1,000}, \texttt{TIMEOUT = 0}, \texttt{OTHER = 0}, \texttt{OVERSIZE\_DROP = 1,000}, \texttt{OVERSIZE\_REPLY = 0}), producing \texttt{Sem\_Reject = 3,000}, \texttt{Len\_Reject = 1,000}, \texttt{Unauthorized\_Commits = 0}, and \texttt{All\_4\_RO\_Intact = YES} (95\% bound: $3/4{,}000 = 750$~ppm). Both Plain COBS+CRC-16 and SerialTransfer~v4.0.0 operate purely at the framing layer (\texttt{Sem\_Reject = 0}, \texttt{Len\_Reject = 0}), forwarding all 4,000 frames unfiltered to application callbacks (\texttt{3,000 OK\_ACK + 1,000 OVERSIZE\_REPLY}) by design.
+
+\textbf{Findings for RQ4 (Cost and v2.1.0 vs.\ v2.2.0 Hardening Trade-Off).} Framing-only baselines achieve lower latency and TX CPU: SerialTransfer~v4.0.0 reaches 641~\textmu{}s median RTT (990~cycles TX encode) and Plain COBS+CRC-16 reaches 709~\textmu{}s (2,312~cycles TX, 240~B RAM), whereas BAVA~v2.2.0 exhibits 801~\textmu{}s median RTT (\texttt{p50}: 799--802~\textmu{}s, \texttt{p99}: 818--825~\textmu{}s, \texttt{Min}: 779--782~\textmu{}s, \texttt{Max}: 829--932~\textmu{}s), \texttt{Act\_Bps = 39,937--40,037}, \texttt{Net\_Bps = 26,548--27,152}, and 688~B RAM ($+92$~\textmu{}s / $+13.0\%$ RTT vs.\ Plain COBS+CRC-16). On the 80~MHz ESP8266 receiver, BAVA~v2.2.0 averages 7,199 decode cycles (lower than SerialTransfer~v4.0.0's 13,058~cycles due to lightweight bitwise CRC-16 and byte-state parsing, though higher than Plain COBS+CRC-16's 2,095~cycles due to dictionary lookup and spinlock/IRQ commit checks).
+
+Table~\ref{tab:v21_vs_v22} directly compares BAVA~v2.1.0 (\texttt{RUN\_ID=0xD674D27B}) against hardened BAVA~v2.2.0 (\texttt{RUN\_ID=0x6C227CD7}). Guarding \texttt{is\_waiting\_ack} inside \texttt{bava\_tx\_lock()} and critical-section TX payload snapshots increased handle size by $+4$~bytes (684~B $\rightarrow$ 688~B), median RTT by $\sim+14$~\textmu{}s (786 $\rightarrow$ 799--802~\textmu{}s), and ESP32 encode cycles by $\sim+1{,}660$~cycles ($\sim 7$~\textmu{}s at 240~MHz). In return, v2.2.0 preserves zero heap delta (322,532~B baseline), gains $+80$~bytes stack headroom (6,512 $\rightarrow$ 6,592~B), trims worst-case ESP8266 decode cycles by 354 (8,746 $\rightarrow$ 8,392; max single-byte cycles 1,113 $\rightarrow$ 1,069), and detects 363 more malformed frames structurally at the framing/COBS stage with 362 fewer falling through to CRC-16 (\texttt{Frame/COBS}: 520 $\rightarrow$ 883, \texttt{CRC16}: 639 $\rightarrow$ 277, \texttt{Len}: 203 $\rightarrow$ 202; total 1,362 unchanged).
 
 \begin{table}[t]
 \centering
-\caption{Hardware Fault-Injection Schedule (Every 75th Frame)}
-\label{tab:fault_schedule}
+\caption{BAVA~v2.1.0 vs.\ Hardened BAVA~v2.2.0 Resource and Timing Delta}
+\label{tab:v21_vs_v22}
 \scriptsize
-\setlength{\tabcolsep}{3.5pt}
-\begin{tabular}{@{}C{0.42in} L{1.35in} L{1.32in}@{}}
+\setlength{\tabcolsep}{3pt}
+\begin{tabular}{@{}L{1.15in} C{0.78in} C{0.82in} C{0.48in}@{}}
 \toprule
-\textbf{Mode} & \textbf{Wire Perturbation Applied} & \textbf{Expected Reject Gate} \\
+\textbf{Metric} & \textbf{v2.1.0} (\texttt{0xD674D27B}) & \textbf{v2.2.0} (\texttt{0x6C227CD7}) & \textbf{Delta} \\
 \midrule
-Mode 1 & \texttt{wire\_buf[0] \textasciicircum= 0xFF} & Gate 2 / Gate 4 (COBS / CRC) \\
-Mode 2 & \texttt{wire\_buf[size/2] \textasciicircum= 0x03} & Gate 4 (2-bit burst, CRC-16) \\
-Mode 3 & Truncate to \texttt{(size/2) + 1 = 20} B with \texttt{0x00} & Gates 1 \& 2 (premature \texttt{0x00}) \\
-Mode 4 & \texttt{wire\_buf[size-2] \textasciicircum= 0xAA} & Gate 4 / Gate 1 (trailing CRC-16) \\
+\texttt{sizeof(bava\_handle\_t)} & 684\,B & 688\,B & $+$4\,B \\
+\texttt{Heap\_Delta} & 0\,B & 0\,B & 0\,B \\
+Min \texttt{Stack\_Free\_B} & 6,512\,B & 6,592\,B & $+$80\,B \\
+RTT \texttt{p50} / \texttt{Avg} (\textmu{}s) & 786 / 785--786 & 799--802 / 799--801 & $\sim+$14\,\textmu{}s \\
+\texttt{Act\_Bps} & 40,672--40,723 & 39,937--40,037 & $-$702 avg \\
+\texttt{Net\_Bps} & 26,876--27,468 & 26,548--27,152 & $-$326 avg \\
+ESP32 \texttt{Pure\_Enc\_Cyc} & 6,104--6,155 & 7,763--7,826 & $\sim+$1,660 \\
+ESP8266 Decode (Min/Avg/Max) & 7,191 / 7,229 / 8,746 & 7,157 / 7,199 / 8,392 & $-$354 max \\
+ESP8266 Max Byte Cyc & 1,113 & 1,069 & $-$44 cyc \\
+Rejections (\texttt{CRC16}/\texttt{COBS}/\texttt{Len}) & 639 / 520 / 203 & 277 / 883 / 202 & $+$363 COBS \\
 \bottomrule
 \end{tabular}
 \end{table}
-
-\subsection{Verified 100,000-Frame Empirical Results}
-
-Table~\ref{tab:results} reports the complete verified dataset from the 100,000-frame hardware run (\texttt{100} windows of \texttt{1,000} frames).
-
-\begin{table}[t]
-\centering
-\caption{Verified BAVA v2.0 Hardware Evaluation Summary (100,000 Frames, 921,600 Baud)}
-\label{tab:results}
-\scriptsize
-\setlength{\tabcolsep}{4pt}
-\begin{tabular}{@{}L{1.75in} L{1.38in}@{}}
-\toprule
-\textbf{Metric} & \textbf{Measured Value} \\
-\midrule
-Total Frames Sent & 100,000 (100 $\times$ 1,000 windows) \\
-Frames Committed OK (\texttt{STM32\_RX}) & 98,669 \\
-Total Rejections (\texttt{STM32\_RX}) & 1,331 (997 CRC-16, 334 Frame/COBS, 0 Len, 0 Sem) \\
-Unexplained Sender Losses & 0 (\texttt{NONE} across all 100 windows) \\
-Silent Corruptions (CRC-32 mismatch) & 0 (95\% upper bound: 30 ppm) \\
-Duplicate Frames Received & 0 \\
-RTT Min / Median (\texttt{p50}) / Avg & 768--777 / 788--789 / 788~$\mu$s \\
-RTT \texttt{p95} / \texttt{p99} / Max & 796--798 / 799--804 / 804--810~$\mu$s \\
-Active Goodput (\texttt{Act\_Bps}) & $\sim$40.57--40.60 KB/s \\
-Net Goodput (\texttt{Net\_Bps}) & $\sim$21.09--21.84 KB/s (50 ms fault timeout) \\
-ESP32 Pure Encode Cost (240 MHz) & 6,089--6,134 cycles/frame ($\sim$25.4--25.6 $\mu$s) \\
-STM32 Decode Cost (72 MHz) & Min 8,744 / Avg 19,813 / Max 25,255 cycles \\
-STM32 Max Single-Byte Cost & 747 cycles ($\sim$10.4 $\mu$s at 72 MHz) \\
-Static Handle Size & \texttt{sizeof(bava\_handle\_t) = 644} bytes \\
-Dynamic Heap Delta & 0 bytes (zero \texttt{malloc}/\texttt{free}) \\
-ESP32 Minimum Free Stack & 6,624 bytes (stabilized from 6,912 B) \\
-\bottomrule
-\end{tabular}
-\end{table}
-
-\textbf{Findings for RQ1 (Corruption Rejection).} In our experiments, 98,669 payloads were committed into application memory on the STM32 receiver, and 0 failed the independent IEEE 802.3 CRC-32 ground-truth verification. Under the Rule of Three for zero observed failure events, no corrupted frame was committed in $N = 98{,}669$ committed frames, corresponding to a 95\% confidence upper bound on undetected silent corruption probability of $3/N \approx 3.04 \times 10^{-5}$ ($\approx 30$~ppm) under this fault model.
-
-\textbf{Findings for RQ3 (Accounting and Recovery).} Receiver-side validation recorded 1,331 total rejections (997 detected at Gate 4 CRC-16 and 334 detected at Gates 1--2 Frame/COBS, with 0 length and 0 semantic rejections as expected under syntactic fault injection). Sender and receiver counters reconcile exactly across the run ($98{,}669 + 1{,}331 = 100{,}000$), with 0 duplicate frames and 0 unexplained sender losses (\texttt{NONE} in all 100 windows). Every non-injected frame adjacent to an injected fault recovered cleanly without multi-frame cascade drops, matching the delimiter resynchronization invariant \textbf{I5}.
-
-\textbf{Findings for RQ4 (Latency, Goodput, CPU, and Footprint).} Across uncorrupted transactions, round-trip time remained tightly bounded between 768--777~$\mu$s minimum and 804--810~$\mu$s maximum, averaging 788~$\mu$s (median 788--789~$\mu$s, \texttt{p99} 799--804~$\mu$s). Subtracting the theoretical 8N1 wire serialization floor for 47~combined TX+ACK bytes at 921,600~baud ($\approx 510\;\mu$s) leaves $\approx 278\;\mu$s for end-to-end software encode, STM32 byte ingestion, critical-section commit, deferred ACK dispatch, and ESP32 polling. On the 240~MHz ESP32, pure encode consumed 6,089--6,134 cycles ($\sim 25.4\text{--}25.6\;\mu$s); on the 72~MHz STM32F103, full-frame decode averaged 19,813 cycles ($\sim 275\;\mu$s, peaking at 25,255 cycles and 747 cycles for a single delimiter-completion byte). Active goodput measured $\sim$40.57--40.60~KB/s, whereas net goodput measured $\sim$21.09--21.84~KB/s because 13--14 injected rejections per 1,000-frame window each stalled the single-outstanding-transaction loop for the configured 50~ms timeout ($\approx 650\text{--}700$~ms overhead per $\sim 778$~ms active window). Memory remained bounded throughout: 644~bytes static RAM, 0~bytes heap delta, and ESP32 minimum free stack stabilizing cleanly at 6,624~bytes after an initial step-down from 6,912~bytes in the earliest windows.
 
 \section{Experience Report: Embedded Benchmarking Pitfalls}
 
-Achieving repeatable, artifact-free UART measurements required identifying and eliminating four instrumentation observer effects on the physical testbench. Table~\ref{tab:pitfalls} summarizes each anomaly in Problem / Symptom / Cause / Fix form.
+Achieving low-overhead measurements over hardware UART required resolving five experimental pitfalls (summarized in Table~\ref{tab:pitfalls}):
 
-\textbf{Pitfall 1: Stack Probing Inside Timed Loop.} During initial runs, RTT measurements fluctuated and exhibited an unexpected $\approx 340\;\mu$s latency baseline offset. Profiling traced the delay to \texttt{uxTaskGetStackHighWaterMark(NULL)} executed per transaction: FreeRTOS scans untouched stack canary words linearly in software. Moving stack inspection outside the timed \texttt{micros()} path to the 1,000-frame window boundary removed the distortion.
+\textbf{Pitfall 1 (Timed-Path Stack Probes):} Calling FreeRTOS \texttt{uxTaskGetStackHighWaterMark()} per frame added $\approx 340$~\textmu{}s from linear canary scanning; moving probes to 1,000-frame window boundaries removed the RTT skew.
 
-\textbf{Pitfall 2: Floating-Point \texttt{snprintf} Heap Allocation.} Logging calculated throughput with \texttt{\%f} format specifiers in \texttt{snprintf()} produced a spurious one-time 264-byte \texttt{Heap\_Delta} during the first CSV window even though the protocol executed zero allocations. Under \texttt{newlib}, first-use floating-point formatting dynamically allocates internal Bigint conversion buffers. Pre-warming \texttt{snprintf()} before sampling \texttt{baseline\_free\_heap} and restricting CSV reporting strictly to integer specifiers (\texttt{\%lu}, \texttt{\%u}, \texttt{\%s}) restored the true 0-byte heap delta.
+\textbf{Pitfall 2 (Float \texttt{snprintf} Malloc):} First-use floating-point \texttt{\%f} formatting inside \texttt{snprintf()} triggered a spurious 264-byte \texttt{newlib} \texttt{Heap\_Delta} in Window~1; pre-warming \texttt{snprintf()} and restricting logs strictly to integer formats restored \texttt{0}~B heap delta.
 
-\textbf{Pitfall 3: Periodic In-Band Receiver Telemetry.} Transmitting summary metrics from the STM32 back over the 921,600~baud test link every 5,000 frames created periodic $\approx 750\;\mu$s stalls on the half-duplex-like request/ACK rhythm, inflating \texttt{Max} RTT columns to $\sim 1.5\text{--}1.6$~ms. Silencing all non-ACK receiver transmissions during active traffic, accumulating counters in STM32 RAM, and transferring \texttt{RxStatsPayload} once at \texttt{SEQ\_END\_OF\_RUN} reduced \texttt{Max} RTT uniformly to 804--810~$\mu$s.
+\textbf{Pitfall 3 (Mid-Run Telemetry Contention):} Periodic receiver diagnostics sent back over the data UART during active traffic created $\approx 750$~\textmu{}s RTT spikes; accumulating counters locally in RAM and fetching structs once at \texttt{SEQ\_SYNTAX\_DONE} and \texttt{SEQ\_END\_OF\_RUN} via \texttt{bava\_send\_read()} eliminated contention.
 
-\textbf{Pitfall 4: Timeout-Dominated Net Goodput.} Injected syntactic faults receive no ACK by design (invariant \textbf{I2}), forcing the sender to wait for \texttt{HARNESS\_TIMEOUT\_MS = 50}~ms before moving on. Reporting only total wall-clock throughput conflated protocol serialization speed with fault-timeout duration ($\sim 21$~KB/s vs. $\sim 40.6$~KB/s). Reporting both \texttt{Act\_Bps} (computed over acknowledged RTT sum) and \texttt{Net\_Bps} (over total wall window elapsed) cleanly separates active protocol efficiency from configurable timeout penalties.
+\textbf{Pitfall 4 (Timeout-Dominated Goodput):} Because dropped faults stall stop-and-wait TX for \texttt{TX\_TIMEOUT\_MS = 25}~ms, reporting only wall-clock \texttt{Net\_Bps} conflated serialization throughput ($\sim 40$~kB/s) with configurable timeout duration ($\sim 26.8$~kB/s). Both metrics are reported separately.
+
+\textbf{Pitfall 5 (Reply Size Parity vs.\ Pacing Tag Parity):} Matching 1-byte application ACKs (\texttt{Rule R24}) achieves equal reply payload size and stop-and-wait pacing across libraries, though baseline ACKs carry a 1-byte \texttt{seq \& 0xFF} tag whereas BAVA~v2.2.0's \texttt{BAVA\_WRITE\_ACK} carries only status matched by \texttt{(waiting\_ack\_id, waiting\_ack\_cmd)}.
 
 \begin{table}[t]
 \centering
-\caption{Measured Embedded Benchmarking Pitfalls and Fixes}
+\caption{Embedded UART Benchmarking Pitfalls and Mitigations}
 \label{tab:pitfalls}
 \scriptsize
 \setlength{\tabcolsep}{3pt}
@@ -349,39 +364,44 @@ Achieving repeatable, artifact-free UART measurements required identifying and e
 \toprule
 \textbf{Problem} & \textbf{Symptom} & \textbf{Cause} & \textbf{Fix} \\
 \midrule
-Stack probe inside timed loop & $\sim$340 $\mu$s extra RTT per frame & Linear stack canary scan inside RTOS probe & Probe strictly at 1,000-frame boundary \\
-Float \texttt{snprintf} & False positive \texttt{Heap\_Delta} & \texttt{newlib} lazy malloc for float formatting & Integer-only \texttt{\%lu/\%u} CSV + pre-warm \\
-Periodic RX telemetry & $\sim$750 $\mu$s RTT \texttt{Max} spikes & Mid-run stats frames colliding on UART & Buffer in RAM; send once at end-of-run \\
-Timeout in net goodput & $\sim$21 KB/s net vs. 40.6 KB/s wire & 50 ms wait per dropped fault dominates wall time & Report \texttt{Act\_Bps} and \texttt{Net\_Bps} separately \\
+Per-frame stack probe & $\sim$340~\textmu{}s RTT offset & Linear canary scan inside timed path & Sample outside timed loop per 1,000 frames \\
+Float \texttt{snprintf} & False 264~B \texttt{Heap\_Delta} & \texttt{newlib} lazy float buffer alloc & Integer \texttt{\%lu/\%u} logs + pre-warm \\
+In-band RX telemetry & $\sim$750~\textmu{}s RTT spikes & Mid-run stats colliding on UART & Buffer in RAM; read via \texttt{SEQ\_SYNTAX\_DONE} \\
+Conflated goodput & $\sim$26.8 vs.\ 40~kB/s gap & 25~ms timeout wait dominates net time & Report \texttt{Act\_Bps} and \texttt{Net\_Bps} \\
+Timed-vs-guard drift & $N+1$ \texttt{ERR\_BUSY} skips & \texttt{BAVA\_TX\_TIMEOUT} $>$ \texttt{WAIT\_GUARD\_MS} & Enforce \texttt{25 < 45 < 100}~ms decoupling \\
 \bottomrule
 \end{tabular}
 \end{table}
 
 \section{Limitations, Threats to Validity, and Disclosures}
 
-\subsection{Limitations and Threats to Validity}
+\subsection{Architectural Limitations and Open Audit Items}
 
-\emph{Hardware and Channel Realism:} Measurements reflect one microcontroller pairing (ESP32 DevKit V1 and STM32F103 Blue Pill) connected by short bench jumper wires at 921,600~baud. Long industrial cabling, electromagnetic bursts, RS-485 transceiver switching turnaround delays, and lower-clocked 8-bit MCUs remain untested in this campaign.
+Inspection of the C99 codebase (\texttt{include/bava.h}, \texttt{src/*.c}) and issue logs confirms both accepted design trade-offs and open limitations for v2.2.0:
+\begin{enumerate}
+    \item \emph{Single-Slot Pending Reply Queue:} \texttt{bava\_handle\_t} retains one scalar slot each for \texttt{pending\_ack\_*} and \texttt{pending\_read\_resp\_*}. Under compliant half-duplex stop-and-wait peers this saves RAM, but back-to-back inbound requests arriving before \texttt{bava\_poll()} runs overwrite the pending reply slot.
+    \item \emph{Maximum Payload Cap (255~Bytes):} Payload length is bounded to \texttt{1..255} bytes (32~B default) by the 8-bit wire \texttt{LEN} field and 8-bit \texttt{rx\_len}/\texttt{rx\_idx} state fields.
+    \item \emph{Cross-Core \texttt{rx\_state} and Lookup Rules:} On dual-core SMP MCUs, \texttt{bava\_process\_byte()} and \texttt{bava\_check\_rx\_timeout()}/\texttt{bava\_tick()} must execute on the same core or task unless \texttt{rx\_state} transitions inside the parser \texttt{switch} are additionally locked. Similarly, variable registration via \texttt{bava\_register\_var()} must finish at startup before traffic begins (ID lookup loops scan \texttt{var\_count} prior to taking the copy lock), and generic Arduino builds outside ESP32/ARM/AVR use \texttt{noInterrupts()}/\texttt{interrupts()} unless \texttt{BAVA\_CRITICAL\_ENTER} is overridden.
+    \item \emph{Non-Blocking TX Try-Lock:} Non-RTOS, STM32 HAL/generic, and Arduino targets use a non-blocking \texttt{volatile bool tx\_lock} flag, returning \texttt{BAVA\_STATUS\_ERR\_BUSY} immediately under contention rather than blocking callers.
+    \item \emph{Raw Struct Endianness:} \texttt{BAVA\_TYPE\_RAW} copies bytes verbatim; callers must manually serialize multi-field structures when communicating across mixed-endian processors.
+    \item \emph{Untagged \texttt{BAVA\_WRITE\_ACK} and Two-Step Update Flags:} \texttt{BAVA\_WRITE\_ACK} carries only status without a transaction tag (\texttt{matched} checks \texttt{waiting\_ack\_id} and \texttt{waiting\_ack\_cmd}), so a late ACK following \texttt{BAVA\_TX\_TIMEOUT} can falsely confirm an immediate same-ID retry; adding a 1-byte echoed sequence tag is targeted for \texttt{v2.3.0}. Separately, \texttt{bava\_var\_updated()} and \texttt{bava\_var\_clear\_update\_status()} execute as two distinct critical-section calls (allowing a narrow read-clear window under concurrent RX writes), and \texttt{error\_callback()} executes synchronously from \texttt{bava\_process\_byte()} (requiring non-blocking callbacks if called from an ISR). Earlier pre-release issues around zero-length \texttt{WRITE\_ACK} handling and discarded \texttt{READ\_RESP} update status are resolved in \texttt{v2.2.0}.
+\end{enumerate}
 
-\emph{Fault Model and Sample Size:} Fault injection exercised four synthetic deterministic bit/truncation modes on every 75th frame across $10^5$ frames. Longer trials ($10^6$ frames or higher) and stochastic burst-noise profiles are needed to tighten the 95\% undetected-error bound below 30~ppm.
+\subsection{Experimental Threats to Validity}
 
-\emph{Deferred Controls and RQ2:} As noted in Section~\ref{sec:eval}, semantic fault injection (\textbf{RQ2}: invalid IDs, wrong lengths, and writes to read-only variables) and empirical head-to-head control baselines---specifically an unvalidated raw framing control, a plain COBS+CRC-16 control without dictionary gating, and a comparative SerialTransfer control---are omitted from this draft and scheduled for subsequent evaluation.
-
-\emph{Protocol Scope Constraints:} Static limits of 32 variables, 32-byte maximum payload, single-outstanding-transaction pacing, and two-node point-to-point topology restrict applicability where multi-node buses or streaming pipelined bulk transfers are required. Moreover, CRC-16/CCITT-FALSE detects accidental channel corruption rather than intentional spoofing.
+Measurements characterize one 3.3V UART hardware pairing (ESP32 DevKit~V1 $\rightarrow$ ESP8266 at 921,600~baud over short jumper leads) and host C99 unit/sanitizer builds; long RS-485 industrial cabling, electrical fast transients, and physical STM32/Zephyr hardware endurance runs are not covered in this dataset. Fault injection exercised 10 deterministic modes across $10^5$ syntactic frames (2,250~ppm 95\% silent-corruption bound) and 4,000 semantic frames (750~ppm 95\% bound); larger sample runs ($10^6$--$10^7$ frames) are required to distinguish CRC-16 vs.\ CRC-8 escape rates with statistical significance. Finally, CRC-16/CCITT-FALSE detects accidental channel corruption rather than intentional malicious tampering.
 
 \subsection{Disclosures}
 
-\textbf{Author Ownership and Licensing.} BAVA is authored and maintained by J. Nishanth Raj and distributed under the GNU General Public License v3.0 (\texttt{GPL-3.0-only}); separate commercial licensing terms are available from the maintainer for proprietary firmware integration.
+\textbf{Author Ownership and Licensing.} BAVA is authored by J.~Nishanth Raj and released under \texttt{GPL-3.0-only}; separate commercial licensing is available from the author.
 
-\textbf{AI-Assistance Disclosure.} Artificial intelligence assistants were used during this work for manuscript drafting, experimental planning, test harness refinement, and LaTeX formatting. All C99 library code, hardware testbench execution, empirical benchmark measurements, and cited references were authored, executed, and verified by the human author.
+\textbf{AI-Assistance Disclosure.} Artificial intelligence tools assisted with manuscript editing, static code review cross-checking, and formatting. All C99 implementation decisions, hardware bench execution, captured logs, and verification checks remain verified against repository artifacts by the author.
 
 \section{Conclusion and Availability}
 
-BAVA is a small, static-memory C99 library that validates every frame on a UART link, and every write it carries, before anything is committed to application memory. By composing established COBS, CRC-16/CCITT-FALSE, and ID-to-pointer dictionary primitives into a five-gate fail-closed commit architecture, BAVA enforces atomic memory updates, commit-before-ACK ordering, and bounded delimiter resynchronization within a 644-byte static handle on ESP32. Across 100,000 hardware UART frames at 921,600~baud with active wire-fault injection, 98,669 frames were committed OK, 1,331 corrupted or truncated frames were rejected, 0 silent corruptions passed an independent CRC-32 verification (95\% upper bound 30~ppm), 0 unexplained sender losses occurred, heap delta remained 0~bytes, and round-trip latency averaged 788~$\mu$s.
+BAVA~v2.2.0 integrates COBS framing, CRC-16/CCITT-FALSE, and an ID-to-pointer permission dictionary into a static-memory ANSI C99 validation layer occupying 688~B on ESP32 with zero heap allocation. Across 100,000 hardware UART frames (921,600~baud, ESP32 $\rightarrow$ ESP8266, 1,333~wire faults) and 4,000 semantic fault tests, BAVA~v2.2.0 committed 98,534 clean frames with 0 unexplained clean losses (30~ppm unmasked bound), 133 expected Mode~5 collateral merges, 0 observed silent corruptions (2,250~ppm bound), and 4,000 of 4,000 semantic rejections (0 unauthorized commits), while explicitly characterizing its $+92$~\textmu{}s RTT overhead relative to Plain COBS+CRC-16 and $+4$~B / $\sim+14$~\textmu{}s hardening cost over \texttt{v2.1.0}.
 
-Immediate next steps focus on completing the semantic fault-injection campaign (\textbf{RQ2}), extending hardware endurance runs to $10^6$ frames, and running unified zero-observer head-to-head benchmarks against unvalidated framing, plain COBS+CRC-16, and SerialTransfer baselines.
-
-\textbf{Availability.} Source code, build configurations (ESP-IDF, Arduino, Zephyr, CMake), and hardware test sketches are open-source at \url{https://github.com/NishanthRaj707/bavaprotocol}.
+\textbf{Availability.} Source code, build manifests (ESP-IDF, Arduino, Zephyr, CMake), raw SHA-256-verified capture logs, and \texttt{parse\_logs.py} are hosted at \url{https://github.com/NishanthRaj707/bavaprotocol}.
 
 \bibliographystyle{IEEEtran}
 \bibliography{references}
